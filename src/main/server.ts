@@ -1,0 +1,50 @@
+import { type Server } from 'node:http';
+import { createHttpApp } from '../presentation/http/app.js';
+import { loadConfig } from './config.js';
+import { buildContainer } from './container.js';
+import { seedDemoData, syncDemoCatalogs } from './demo-seed.js';
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const container = await buildContainer(config);
+  const { logger } = container;
+
+  if (config.SEED_DEMO) {
+    await seedDemoData(container, config.DEMO_UPSTREAM_URL);
+    await syncDemoCatalogs(container);
+  }
+
+  const app = createHttpApp(container.http);
+  const server: Server = app.listen(config.PORT, config.HOST, () => {
+    logger.info('MCP Gateway escuchando', {
+      url: config.issuer,
+      mcp: config.resource,
+      storage: config.STORAGE_DRIVER,
+      rateLimit: config.RATE_LIMIT_DRIVER,
+    });
+  });
+  server.headersTimeout = 65_000;
+  server.requestTimeout = 120_000;
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info('Apagando…', { signal });
+    server.close(() => {
+      void container.close().then(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(1), 15_000).unref();
+  };
+  process.on('SIGTERM', () => {
+    shutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    shutdown('SIGINT');
+  });
+}
+
+main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+});

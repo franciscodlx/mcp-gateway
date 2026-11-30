@@ -1,0 +1,224 @@
+import { Redis } from 'ioredis';
+import { AuditQueries } from '../application/audit/audit-queries.js';
+import { ManageAccess } from '../application/admin/manage-access.js';
+import { ManageCatalog } from '../application/admin/manage-catalog.js';
+import { AuthenticateUser } from '../application/auth/authenticate-user.js';
+import { PrincipalLoader } from '../application/auth/principal-loader.js';
+import { ResolvePrincipal } from '../application/auth/resolve-principal.js';
+import { SyncUpstreamCatalog } from '../application/catalog/sync-upstream-catalog.js';
+import { CompleteAuthorization, ValidateAuthorizationRequest } from '../application/oauth/authorize.js';
+import { ClientAuthenticator } from '../application/oauth/client-authenticator.js';
+import { type OAuthSettings } from '../application/oauth/oauth-settings.js';
+import { RegisterClient } from '../application/oauth/register-client.js';
+import { RevokeToken } from '../application/oauth/revoke-token.js';
+import {
+  ClientCredentialsGrant,
+  ExchangeAuthorizationCode,
+  RefreshAccessToken,
+} from '../application/oauth/token-grants.js';
+import { TokenIssuer } from '../application/oauth/token-issuer.js';
+import { type AuditLog } from '../application/ports/audit-log.js';
+import { type RateLimiter } from '../application/ports/rate-limiter.js';
+import {
+  type AuthorizationCodeRepository,
+  type OAuthClientRepository,
+  type RefreshTokenRepository,
+  type RoleRepository,
+  type TenantRepository,
+  type ToolCatalogRepository,
+  type UpstreamRepository,
+  type UserRepository,
+} from '../application/ports/repositories.js';
+import { type HealthCheck, type Logger } from '../application/ports/system.js';
+import { InvokeTool } from '../application/tools/invoke-tool.js';
+import { ListAuthorizedTools } from '../application/tools/list-authorized-tools.js';
+import { JoseAccessTokenService } from '../infrastructure/crypto/jose-access-token-service.js';
+import { NodeSecretGenerator } from '../infrastructure/crypto/node-secret-generator.js';
+import { ScryptPasswordHasher } from '../infrastructure/crypto/scrypt-password-hasher.js';
+import { createPino, PinoLogger } from '../infrastructure/logging/pino-logger.js';
+import { McpUpstreamInvoker } from '../infrastructure/mcp/mcp-upstream-invoker.js';
+import { MemoryAuditLog } from '../infrastructure/persistence/memory/memory-audit-log.js';
+import * as mem from '../infrastructure/persistence/memory/memory-repositories.js';
+import { createPool, migrate, PostgresHealthCheck } from '../infrastructure/persistence/postgres/database.js';
+import { PostgresAuditLog } from '../infrastructure/persistence/postgres/postgres-audit-log.js';
+import * as pgr from '../infrastructure/persistence/postgres/postgres-repositories.js';
+import { MemoryRateLimiter } from '../infrastructure/rate-limit/memory-rate-limiter.js';
+import { RedisHealthCheck } from '../infrastructure/rate-limit/redis-health-check.js';
+import { RedisRateLimiter } from '../infrastructure/rate-limit/redis-rate-limiter.js';
+import { SystemClock, UuidGenerator } from '../infrastructure/system/system.js';
+import { type HttpDependencies } from '../presentation/http/dependencies.js';
+import { type AppConfig } from './config.js';
+
+export const SERVER_INFO = { name: 'mcp-gateway', version: '0.1.0' } as const;
+
+export interface Repositories {
+  tenants: TenantRepository;
+  users: UserRepository;
+  roles: RoleRepository;
+  clients: OAuthClientRepository;
+  codes: AuthorizationCodeRepository;
+  refreshTokens: RefreshTokenRepository;
+  upstreams: UpstreamRepository;
+  catalog: ToolCatalogRepository;
+  audit: AuditLog;
+}
+
+export interface Container {
+  readonly config: AppConfig;
+  readonly logger: Logger;
+  readonly repos: Repositories;
+  readonly http: HttpDependencies;
+  readonly passwords: ScryptPasswordHasher;
+  readonly secrets: NodeSecretGenerator;
+  readonly sync: SyncUpstreamCatalog;
+  close(): Promise<void>;
+}
+
+/**
+ * Raíz de composición: el único lugar que conoce las implementaciones concretas.
+ * Elegir memoria/Postgres o memoria/Redis es una decisión de configuración, no de código.
+ */
+export async function buildContainer(
+  config: AppConfig,
+  overrides: { logger?: Logger } = {},
+): Promise<Container> {
+  const logger = overrides.logger ?? new PinoLogger(createPino(config.LOG_LEVEL, config.LOG_PRETTY));
+  const clock = new SystemClock();
+  const ids = new UuidGenerator();
+  const secrets = new NodeSecretGenerator();
+  const passwords = new ScryptPasswordHasher();
+  const closers: (() => Promise<unknown>)[] = [];
+  const healthChecks: HealthCheck[] = [];
+
+  // --- Persistencia ---------------------------------------------------------------
+  let repos: Repositories;
+  if (config.STORAGE_DRIVER === 'postgres') {
+    const pool = createPool(required(config.DATABASE_URL, 'DATABASE_URL'));
+    closers.push(() => pool.end());
+    healthChecks.push(new PostgresHealthCheck(pool));
+    await migrate(pool, logger);
+    repos = {
+      tenants: new pgr.PgTenantRepository(pool),
+      users: new pgr.PgUserRepository(pool),
+      roles: new pgr.PgRoleRepository(pool),
+      clients: new pgr.PgOAuthClientRepository(pool),
+      codes: new pgr.PgAuthorizationCodeRepository(pool),
+      refreshTokens: new pgr.PgRefreshTokenRepository(pool),
+      upstreams: new pgr.PgUpstreamRepository(pool),
+      catalog: new pgr.PgToolCatalogRepository(pool),
+      audit: new PostgresAuditLog(pool, clock, ids),
+    };
+  } else {
+    repos = {
+      tenants: new mem.MemoryTenantRepository(),
+      users: new mem.MemoryUserRepository(),
+      roles: new mem.MemoryRoleRepository(),
+      clients: new mem.MemoryOAuthClientRepository(),
+      codes: new mem.MemoryAuthorizationCodeRepository(),
+      refreshTokens: new mem.MemoryRefreshTokenRepository(),
+      upstreams: new mem.MemoryUpstreamRepository(),
+      catalog: new mem.MemoryToolCatalogRepository(),
+      audit: new MemoryAuditLog(clock, ids),
+    };
+  }
+
+  // --- Rate limiting --------------------------------------------------------------
+  let rateLimiter: RateLimiter;
+  if (config.RATE_LIMIT_DRIVER === 'redis') {
+    const redis = new Redis(required(config.REDIS_URL, 'REDIS_URL'), {
+      maxRetriesPerRequest: 2,
+      enableOfflineQueue: false,
+      lazyConnect: true,
+    });
+    await redis.connect();
+    closers.push(() => redis.quit());
+    healthChecks.push(new RedisHealthCheck(redis));
+    rateLimiter = new RedisRateLimiter(redis);
+  } else {
+    rateLimiter = new MemoryRateLimiter(clock);
+  }
+
+  // --- Seguridad y upstreams ------------------------------------------------------
+  const tokens = await JoseAccessTokenService.create(config.issuer, config.jwtPrivateKeyPem);
+  if (!config.jwtPrivateKeyPem) {
+    logger.warn('Usando clave de firma efímera: los tokens se invalidan al reiniciar (solo desarrollo).');
+  }
+  const invoker = new McpUpstreamInvoker(logger, SERVER_INFO);
+  closers.push(() => invoker.close());
+
+  const settings: OAuthSettings = {
+    issuer: config.issuer,
+    resource: config.resource,
+    accessTokenTtlSeconds: config.ACCESS_TOKEN_TTL_SECONDS,
+    refreshTokenTtlSeconds: config.REFRESH_TOKEN_TTL_SECONDS,
+    authorizationCodeTtlSeconds: config.AUTH_CODE_TTL_SECONDS,
+    allowDynamicRegistration: config.ALLOW_DYNAMIC_CLIENT_REGISTRATION,
+    loginQuota: { capacity: 20, refillPerMinute: 10 },
+  };
+
+  // --- Casos de uso ---------------------------------------------------------------
+  const { audit } = repos;
+  const principals = new PrincipalLoader(repos);
+  const validateAuthorization = new ValidateAuthorizationRequest({ clients: repos.clients, settings });
+  const authenticate = new AuthenticateUser({ ...repos, passwords, rateLimiter, audit, settings });
+  const issuer = new TokenIssuer({ tokens, refreshTokens: repos.refreshTokens, secrets, clock, settings });
+  const grantDeps = { ...repos, principals, issuer, secrets, ids, clock, audit, settings };
+  const sync = new SyncUpstreamCatalog({ ...repos, invoker, audit });
+
+  const http: HttpDependencies = {
+    settings,
+    serverInfo: SERVER_INFO,
+    logger,
+    healthChecks,
+    rateLimiter,
+    tokens,
+    trustProxy: config.TRUST_PROXY,
+    ...(config.SEED_DEMO ? { demoHint: DEMO_HINT } : {}),
+    useCases: {
+      resolvePrincipal: new ResolvePrincipal({ tokens, principals }),
+      registerClient: new RegisterClient({ clients: repos.clients, secrets, ids, clock, audit, settings }),
+      validateAuthorization,
+      completeAuthorization: new CompleteAuthorization({
+        validate: validateAuthorization,
+        authenticate,
+        codes: repos.codes,
+        secrets,
+        ids,
+        clock,
+        settings,
+      }),
+      clientAuthenticator: new ClientAuthenticator({ clients: repos.clients, secrets }),
+      exchangeCode: new ExchangeAuthorizationCode(grantDeps),
+      refreshToken: new RefreshAccessToken(grantDeps),
+      clientCredentials: new ClientCredentialsGrant(grantDeps),
+      revokeToken: new RevokeToken({ refreshTokens: repos.refreshTokens, secrets, clock, audit }),
+      listTools: new ListAuthorizedTools({ ...repos, audit }),
+      invokeTool: new InvokeTool({ ...repos, rateLimiter, invoker, audit, clock, logger }),
+      manageAccess: new ManageAccess({ ...repos, audit }),
+      manageCatalog: new ManageCatalog({ ...repos, sync, ids, audit }),
+      auditQueries: new AuditQueries({ audit }),
+    },
+  };
+
+  return {
+    config,
+    logger,
+    repos,
+    http,
+    passwords,
+    secrets,
+    sync,
+    async close() {
+      for (const close of closers.reverse()) await close().catch(() => undefined);
+    },
+  };
+}
+
+function required(value: string | undefined, name: string): string {
+  if (!value) throw new Error(`${name} es requerido.`);
+  return value;
+}
+
+const DEMO_HINT = `<strong>Entorno demo</strong> · contraseña <code>Passw0rd!</code><br>
+<code>acme</code>: alice@acme.test (admin), bob@acme.test (analista), carol@acme.test (aprobadora)<br>
+<code>globex</code>: eve@globex.test (admin), frank@globex.test (lector)`;

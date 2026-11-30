@@ -1,0 +1,59 @@
+{
+  "name": "mcp-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MCP Gateway empresarial: puerta de entrada única para que agentes usen herramientas internas con OAuth 2.1, permisos por herramienta/usuario, auditoría, límites de uso y multi-tenant.",
+  "type": "module",
+  "packageManager": "pnpm@12.4.2",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "SEED_DEMO=true LOG_PRETTY=true tsx watch --env-file-if-exists=.env src/main/server.ts",
+    "dev:upstream": "tsx watch demo/upstream/main.ts",
+    "start": "node --enable-source-maps dist/src/main/server.js",
+    "start:upstream": "node dist/demo/upstream/main.js",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test",
+    "db:migrate": "tsx --env-file-if-exists=.env src/main/migrate.ts",
+    "demo": "tsx scripts/demo-agent.ts",
+    "keys:generate": "tsx scripts/generate-signing-key.ts",
+    "up": "docker compose up -d --build",
+    "down": "docker compose down"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "express": "5.3.0",
+    "helmet": "8.3.0",
+    "ioredis": "6.1.0",
+    "jose": "6.2.18",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/express": "5.0.6",
+    "@types/node": "22.20.7",
+    "@types/pg": "8.23.1",
+    "@types/supertest": "7.2.1",
+    "@vitest/coverage-v8": "5.1.2",
+    "eslint": "10.15.0",
+    "eslint-config-prettier": "10.1.8",
+    "pino-pretty": "13.2.0",
+    "prettier": "3.10.1",
+    "supertest": "7.3.2",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

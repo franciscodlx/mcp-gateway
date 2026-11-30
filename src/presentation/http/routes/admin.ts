@@ -1,0 +1,170 @@
+import express, { Router } from 'express';
+import { z } from 'zod';
+import { type AuditEvent } from '../../../domain/audit/audit-event.js';
+import { handle } from '../async-handler.js';
+import { principalOf } from '../context.js';
+import { type HttpDependencies } from '../dependencies.js';
+import { bearerAuth } from '../middleware/bearer-auth.js';
+import { resourceMetadataUrl } from './well-known.js';
+
+const grantSchema = z.object({ pattern: z.string().min(1).max(128), effect: z.enum(['allow', 'deny']) });
+const riskSchema = z.enum(['low', 'medium', 'high']);
+
+const roleBody = z.object({
+  description: z.string().max(500).default(''),
+  grants: z.array(grantSchema).max(200),
+});
+const accessBody = z.object({ roles: z.array(z.string()).max(50), grants: z.array(grantSchema).max(200) });
+const upstreamBody = z.object({
+  namespace: z.string(),
+  displayName: z.string().min(1).max(100),
+  url: z.url(),
+  headers: z.record(z.string(), z.string()).optional(),
+  defaultRiskLevel: riskSchema.optional(),
+  riskOverrides: z.record(z.string(), riskSchema).optional(),
+  timeoutMs: z.number().int().optional(),
+});
+const toolPatch = z
+  .object({ enabled: z.boolean().optional(), riskLevel: riskSchema.optional() })
+  .refine((p) => p.enabled !== undefined || p.riskLevel !== undefined, 'Nada que actualizar.');
+const auditFilter = z.object({
+  action: z.string().optional(),
+  outcome: z.enum(['success', 'denied', 'error', 'rate_limited']).optional(),
+  actor: z.string().optional(),
+  resource: z.string().optional(),
+  from: z.coerce.date().optional(),
+  to: z.coerce.date().optional(),
+  before: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+});
+
+/** API REST de administración, siempre acotada al tenant del administrador autenticado. */
+export function adminRoutes(deps: HttpDependencies): Router {
+  const { manageAccess, manageCatalog, auditQueries } = deps.useCases;
+  const router = Router();
+  router.use(bearerAuth(deps.useCases.resolvePrincipal, resourceMetadataUrl(deps.settings)));
+  router.use(express.json({ limit: '256kb' }));
+
+  router.get('/me', (_req, res) => {
+    const p = principalOf(res);
+    res.json({
+      kind: p.kind,
+      subject: p.subject,
+      tenantId: p.tenantId,
+      clientId: p.clientId,
+      displayName: p.displayName,
+      roles: p.roles,
+      grants: p.grants,
+      scopes: [...p.scopes],
+    });
+  });
+
+  router.get(
+    '/audit',
+    handle(async (req, res) => {
+      const f = auditFilter.parse(req.query);
+      const events = await auditQueries.search(principalOf(res), {
+        limit: f.limit,
+        ...(f.action ? { action: f.action as AuditEvent['action'] } : {}),
+        ...(f.outcome ? { outcome: f.outcome } : {}),
+        ...(f.actor ? { actorId: f.actor } : {}),
+        ...(f.resource ? { resource: f.resource } : {}),
+        ...(f.from ? { from: f.from } : {}),
+        ...(f.to ? { to: f.to } : {}),
+        ...(f.before ? { before: f.before } : {}),
+      });
+      const last = events.at(-1);
+      res.json({ events, nextBefore: events.length === f.limit && last ? last.sequence : null });
+    }),
+  );
+  router.get(
+    '/audit/verify',
+    handle(async (_req, res) => {
+      res.json(await auditQueries.verifyIntegrity(principalOf(res)));
+    }),
+  );
+
+  router.get(
+    '/roles',
+    handle(async (_req, res) => {
+      res.json({ roles: await manageAccess.listRoles(principalOf(res)) });
+    }),
+  );
+  router.put(
+    '/roles/:name',
+    handle(async (req, res) => {
+      const body = roleBody.parse(req.body);
+      res.json(
+        await manageAccess.upsertRole(principalOf(res), { name: String(req.params['name']), ...body }),
+      );
+    }),
+  );
+
+  router.get(
+    '/users',
+    handle(async (_req, res) => {
+      res.json({ users: await manageAccess.listUsers(principalOf(res)) });
+    }),
+  );
+  router.put(
+    '/users/:id/access',
+    handle(async (req, res) => {
+      await manageAccess.updateUserAccess(
+        principalOf(res),
+        String(req.params['id']),
+        accessBody.parse(req.body),
+      );
+      res.status(204).end();
+    }),
+  );
+
+  router.get(
+    '/upstreams',
+    handle(async (_req, res) => {
+      res.json({ upstreams: await manageCatalog.listUpstreams(principalOf(res)) });
+    }),
+  );
+  router.post(
+    '/upstreams',
+    handle(async (req, res) => {
+      const body = upstreamBody.parse(req.body);
+      const { headers, defaultRiskLevel, riskOverrides, timeoutMs, ...required } = body;
+      res.status(201).json(
+        await manageCatalog.registerUpstream(principalOf(res), {
+          ...required,
+          ...(headers ? { headers } : {}),
+          ...(defaultRiskLevel ? { defaultRiskLevel } : {}),
+          ...(riskOverrides ? { riskOverrides } : {}),
+          ...(timeoutMs ? { timeoutMs } : {}),
+        }),
+      );
+    }),
+  );
+  router.post(
+    '/upstreams/:id/sync',
+    handle(async (req, res) => {
+      res.json(await manageCatalog.syncUpstream(principalOf(res), String(req.params['id'])));
+    }),
+  );
+
+  router.get(
+    '/tools',
+    handle(async (_req, res) => {
+      res.json({ tools: await manageCatalog.listTools(principalOf(res)) });
+    }),
+  );
+  router.patch(
+    '/tools/:name',
+    handle(async (req, res) => {
+      const patch = toolPatch.parse(req.body);
+      res.json(
+        await manageCatalog.updateTool(principalOf(res), String(req.params['name']), {
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.riskLevel ? { riskLevel: patch.riskLevel } : {}),
+        }),
+      );
+    }),
+  );
+
+  return router;
+}

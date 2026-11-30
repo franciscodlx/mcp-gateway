@@ -1,0 +1,76 @@
+import { type Role, type ToolGrant } from '../../domain/access/role.js';
+import { type ToolDefinition } from '../../domain/catalog/tool.js';
+import { type Upstream } from '../../domain/catalog/upstream.js';
+import { type User } from '../../domain/identity/user.js';
+import { type AuthorizationCode, type RefreshToken } from '../../domain/oauth/grants.js';
+import { type OAuthClient } from '../../domain/oauth/oauth-client.js';
+import { type Tenant } from '../../domain/tenancy/tenant.js';
+
+/*
+ * Puertos de persistencia. Toda consulta de datos de negocio recibe `tenantId`
+ * explícito: el aislamiento multi-tenant se garantiza en la firma, no en la memoria del dev.
+ */
+
+export interface TenantRepository {
+  findById(id: string): Promise<Tenant | null>;
+  findBySlug(slug: string): Promise<Tenant | null>;
+  save(tenant: Tenant): Promise<void>;
+}
+
+export interface UserRepository {
+  findById(tenantId: string, userId: string): Promise<User | null>;
+  findByEmail(tenantId: string, email: string): Promise<User | null>;
+  list(tenantId: string): Promise<User[]>;
+  save(user: User): Promise<void>;
+  updateAccess(
+    tenantId: string,
+    userId: string,
+    access: { roles: string[]; grants: ToolGrant[] },
+  ): Promise<boolean>;
+}
+
+export interface RoleRepository {
+  list(tenantId: string): Promise<Role[]>;
+  findByNames(tenantId: string, names: readonly string[]): Promise<Role[]>;
+  save(role: Role): Promise<void>;
+}
+
+export interface OAuthClientRepository {
+  findById(clientId: string): Promise<OAuthClient | null>;
+  save(client: OAuthClient): Promise<void>;
+}
+
+export interface ConsumeCodeResult {
+  readonly code: AuthorizationCode;
+  /** true si ya se había canjeado antes: indicio de robo, hay que revocar. */
+  readonly alreadyConsumed: boolean;
+}
+
+export interface AuthorizationCodeRepository {
+  save(code: AuthorizationCode): Promise<void>;
+  /** Marca el código como usado de forma atómica. */
+  consume(codeHash: string, at: Date): Promise<ConsumeCodeResult | null>;
+}
+
+export interface RefreshTokenRepository {
+  save(token: RefreshToken): Promise<void>;
+  findByHash(tokenHash: string): Promise<RefreshToken | null>;
+  /** Marca como rotado solo si seguía vigente. Devuelve false si otro request ganó la carrera. */
+  markRotated(tokenHash: string, at: Date): Promise<boolean>;
+  revokeFamily(familyId: string, at: Date): Promise<number>;
+}
+
+export interface UpstreamRepository {
+  list(tenantId: string): Promise<Upstream[]>;
+  findById(tenantId: string, upstreamId: string): Promise<Upstream | null>;
+  findByNamespace(tenantId: string, namespace: string): Promise<Upstream | null>;
+  save(upstream: Upstream): Promise<void>;
+}
+
+export interface ToolCatalogRepository {
+  list(tenantId: string): Promise<ToolDefinition[]>;
+  findByName(tenantId: string, name: string): Promise<ToolDefinition | null>;
+  /** Reemplaza atómicamente el catálogo de un upstream (tras sincronizar). */
+  replaceForUpstream(tenantId: string, upstreamId: string, tools: readonly ToolDefinition[]): Promise<void>;
+  save(tool: ToolDefinition): Promise<void>;
+}

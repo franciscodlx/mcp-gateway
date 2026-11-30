@@ -1,0 +1,60 @@
+# Arquitectura
+
+Clean Architecture / hexagonal. La dependencia apunta solo hacia dentro y **ESLint la hace cumplir**
+(`no-restricted-imports` por capa en `eslint.config.mjs`).
+
+```
+src/
+├── domain/          Reglas puras, sin I/O ni frameworks
+│   ├── access/      Principal, scopes, roles/grants, patrones glob, evaluador de política
+│   ├── audit/       Evento, cadena de hashes, redacción
+│   ├── catalog/     Herramientas y upstreams (namespaces, riesgo)
+│   ├── identity/    Usuario
+│   ├── oauth/       Cliente, códigos, refresh tokens, PKCE, reglas de redirect_uri
+│   ├── quota/       Reglas de token bucket y resolución de buckets
+│   └── tenancy/     Tenant y cuotas
+├── application/     Casos de uso + puertos (interfaces)
+│   ├── ports/       Repositorios, AuditLog, RateLimiter, ToolInvoker, AccessTokenService…
+│   ├── oauth/       Registro, authorize, grants de token, revocación
+│   ├── auth/        Login, Bearer → Principal
+│   ├── tools/       ListAuthorizedTools, InvokeTool
+│   ├── catalog/     Sincronización de catálogos
+│   ├── admin/       Roles, usuarios, upstreams, herramientas
+│   └── audit/       Búsqueda y verificación de integridad
+├── infrastructure/  Adaptadores: Postgres | memoria, Redis | memoria, jose, scrypt, SDK MCP, pino
+├── presentation/    Express (OAuth, MCP, admin, health) y adaptador MCP
+└── main/            Config (zod, fail-fast), raíz de composición, entrypoints
+```
+
+## Pipeline de `tools/call`
+
+```
+Bearer JWT ──verify(iss, aud, exp, firma)──▶ PrincipalLoader (estado ACTUAL: tenant activo, usuario activo, roles)
+   ▶ InvokeTool
+       1. tenant activo
+       2. herramienta existe en el catálogo del tenant      (inexistente ≡ no autorizada: no se filtra el catálogo)
+       3. evaluateToolAccess: scope → habilitada → deny-overrides → allow → default-deny
+       4. cuotas: herramienta → usuario → tenant            (de lo específico a lo general)
+       5. upstream habilitado → McpUpstreamInvoker (identidad en _meta, credencial de servicio en headers)
+       6. auditoría del resultado (success | denied | rate_limited | error) con args redactados
+```
+
+Los fallos se devuelven al agente como resultado MCP `isError` (con código estable), no como error JSON-RPC:
+así el modelo los entiende y puede reaccionar.
+
+## Decisiones clave
+
+- [ADR-001](adr/001-gateway-como-authorization-server.md) — El gateway es su propio Authorization Server OAuth 2.1.
+- [ADR-002](adr/002-modelo-de-autorizacion.md) — Modelo de autorización: scopes gruesos + política fina por herramienta.
+- [ADR-003](adr/003-auditoria-con-cadena-de-hashes.md) — Auditoría append-only con cadena de hashes por tenant.
+- [ADR-004](adr/004-mcp-stateless.md) — Endpoint MCP stateless y pool de conexiones a upstreams.
+
+## Puntos de extensión
+
+| Necesidad                                           | Dónde                                                                    |
+| --------------------------------------------------- | ------------------------------------------------------------------------ |
+| SSO corporativo (OIDC/SAML) en lugar de contraseñas | `AuthenticateUser` (o un nuevo caso de uso que federe y emita el código) |
+| Secretos de upstream en Vault/KMS                   | `Upstream.headers` → resolver en `McpUpstreamInvoker`                    |
+| Exportar auditoría a SIEM                           | Decorador de `AuditLog` que publique en una cola tras el `append`        |
+| Aprobación humana para riesgo alto                  | Paso adicional en `InvokeTool` antes de invocar el upstream              |
+| Otro almacenamiento / limitador                     | Implementar el puerto y elegirlo en `main/container.ts`                  |

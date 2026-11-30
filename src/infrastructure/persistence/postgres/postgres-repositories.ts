@@ -1,0 +1,431 @@
+import {
+  type AuthorizationCodeRepository,
+  type ConsumeCodeResult,
+  type OAuthClientRepository,
+  type RefreshTokenRepository,
+  type RoleRepository,
+  type TenantRepository,
+  type ToolCatalogRepository,
+  type UpstreamRepository,
+  type UserRepository,
+} from '../../../application/ports/repositories.js';
+import { type Role, type ToolGrant } from '../../../domain/access/role.js';
+import { type Scope } from '../../../domain/access/scopes.js';
+import { type RiskLevel, type ToolDefinition } from '../../../domain/catalog/tool.js';
+import { type Upstream } from '../../../domain/catalog/upstream.js';
+import { normalizeEmail, type User, type UserStatus } from '../../../domain/identity/user.js';
+import { type AuthorizationCode, type RefreshToken } from '../../../domain/oauth/grants.js';
+import {
+  type ClientAuthMethod,
+  type GrantType,
+  type OAuthClient,
+} from '../../../domain/oauth/oauth-client.js';
+import { type Tenant, type TenantQuotas, type TenantStatus } from '../../../domain/tenancy/tenant.js';
+import { type PrincipalKind } from '../../../domain/access/principal.js';
+import { type Pool, withTransaction } from './database.js';
+
+type Row = Record<string, unknown>;
+
+/* --- helpers de mapeo -------------------------------------------------------- */
+const str = (v: unknown) => v as string;
+const optStr = (v: unknown) => (v === null || v === undefined ? undefined : (v as string));
+const optDate = (v: unknown) => (v === null || v === undefined ? undefined : (v as Date));
+const withOpt = <K extends string, V>(key: K, value: V | undefined) =>
+  (value === undefined ? {} : { [key]: value }) as Partial<Record<K, V>>;
+
+async function one(pool: Pool, sql: string, params: unknown[]): Promise<Row | null> {
+  const { rows } = await pool.query<Row>(sql, params);
+  return rows[0] ?? null;
+}
+
+/* --- Tenants ----------------------------------------------------------------- */
+const toTenant = (r: Row): Tenant => ({
+  id: str(r['id']),
+  slug: str(r['slug']),
+  name: str(r['name']),
+  status: r['status'] as TenantStatus,
+  quotas: r['quotas'] as TenantQuotas,
+  createdAt: r['created_at'] as Date,
+});
+
+export class PgTenantRepository implements TenantRepository {
+  constructor(private readonly pool: Pool) {}
+  async findById(id: string) {
+    const row = await one(this.pool, 'SELECT * FROM tenants WHERE id = $1', [id]);
+    return row && toTenant(row);
+  }
+  async findBySlug(slug: string) {
+    const row = await one(this.pool, 'SELECT * FROM tenants WHERE slug = $1', [slug]);
+    return row && toTenant(row);
+  }
+  async save(t: Tenant) {
+    await this.pool.query(
+      `INSERT INTO tenants (id, slug, name, status, quotas, created_at) VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, name = EXCLUDED.name, status = EXCLUDED.status, quotas = EXCLUDED.quotas`,
+      [t.id, t.slug, t.name, t.status, JSON.stringify(t.quotas), t.createdAt],
+    );
+  }
+}
+
+/* --- Users ------------------------------------------------------------------- */
+const toUser = (r: Row): User => ({
+  id: str(r['id']),
+  tenantId: str(r['tenant_id']),
+  email: str(r['email']),
+  displayName: str(r['display_name']),
+  passwordHash: str(r['password_hash']),
+  status: r['status'] as UserStatus,
+  roles: r['roles'] as string[],
+  grants: r['grants'] as ToolGrant[],
+});
+
+export class PgUserRepository implements UserRepository {
+  constructor(private readonly pool: Pool) {}
+  async findById(tenantId: string, userId: string) {
+    const row = await one(this.pool, 'SELECT * FROM users WHERE tenant_id = $1 AND id = $2', [
+      tenantId,
+      userId,
+    ]);
+    return row && toUser(row);
+  }
+  async findByEmail(tenantId: string, email: string) {
+    const row = await one(this.pool, 'SELECT * FROM users WHERE tenant_id = $1 AND email = $2', [
+      tenantId,
+      normalizeEmail(email),
+    ]);
+    return row && toUser(row);
+  }
+  async list(tenantId: string) {
+    const { rows } = await this.pool.query<Row>('SELECT * FROM users WHERE tenant_id = $1 ORDER BY email', [
+      tenantId,
+    ]);
+    return rows.map(toUser);
+  }
+  async save(u: User) {
+    await this.pool.query(
+      `INSERT INTO users (tenant_id, id, email, display_name, password_hash, status, roles, grants)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (tenant_id, id) DO UPDATE SET email = EXCLUDED.email, display_name = EXCLUDED.display_name,
+         password_hash = EXCLUDED.password_hash, status = EXCLUDED.status, roles = EXCLUDED.roles, grants = EXCLUDED.grants`,
+      [
+        u.tenantId,
+        u.id,
+        normalizeEmail(u.email),
+        u.displayName,
+        u.passwordHash,
+        u.status,
+        u.roles,
+        JSON.stringify(u.grants),
+      ],
+    );
+  }
+  async updateAccess(tenantId: string, userId: string, access: { roles: string[]; grants: ToolGrant[] }) {
+    const result = await this.pool.query(
+      'UPDATE users SET roles = $3, grants = $4 WHERE tenant_id = $1 AND id = $2',
+      [tenantId, userId, access.roles, JSON.stringify(access.grants)],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+}
+
+/* --- Roles ------------------------------------------------------------------- */
+const toRole = (r: Row): Role => ({
+  tenantId: str(r['tenant_id']),
+  name: str(r['name']),
+  description: str(r['description']),
+  grants: r['grants'] as ToolGrant[],
+});
+
+export class PgRoleRepository implements RoleRepository {
+  constructor(private readonly pool: Pool) {}
+  async list(tenantId: string) {
+    const { rows } = await this.pool.query<Row>('SELECT * FROM roles WHERE tenant_id = $1 ORDER BY name', [
+      tenantId,
+    ]);
+    return rows.map(toRole);
+  }
+  async findByNames(tenantId: string, names: readonly string[]) {
+    if (names.length === 0) return [];
+    const { rows } = await this.pool.query<Row>(
+      'SELECT * FROM roles WHERE tenant_id = $1 AND name = ANY($2)',
+      [tenantId, names],
+    );
+    return rows.map(toRole);
+  }
+  async save(role: Role) {
+    await this.pool.query(
+      `INSERT INTO roles (tenant_id, name, description, grants) VALUES ($1,$2,$3,$4)
+       ON CONFLICT (tenant_id, name) DO UPDATE SET description = EXCLUDED.description, grants = EXCLUDED.grants`,
+      [role.tenantId, role.name, role.description, JSON.stringify(role.grants)],
+    );
+  }
+}
+
+/* --- OAuth clients ----------------------------------------------------------- */
+const toClient = (r: Row): OAuthClient => ({
+  clientId: str(r['client_id']),
+  clientName: str(r['client_name']),
+  redirectUris: r['redirect_uris'] as string[],
+  grantTypes: r['grant_types'] as GrantType[],
+  tokenEndpointAuthMethod: r['auth_method'] as ClientAuthMethod,
+  ...withOpt('clientSecretHash', optStr(r['secret_hash'])),
+  allowedScopes: r['allowed_scopes'] as Scope[],
+  ...withOpt('tenantId', optStr(r['tenant_id'])),
+  serviceRoles: r['service_roles'] as string[],
+  createdAt: r['created_at'] as Date,
+});
+
+export class PgOAuthClientRepository implements OAuthClientRepository {
+  constructor(private readonly pool: Pool) {}
+  async findById(clientId: string) {
+    const row = await one(this.pool, 'SELECT * FROM oauth_clients WHERE client_id = $1', [clientId]);
+    return row && toClient(row);
+  }
+  async save(c: OAuthClient) {
+    await this.pool.query(
+      `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, auth_method, secret_hash,
+         allowed_scopes, tenant_id, service_roles, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (client_id) DO UPDATE SET client_name = EXCLUDED.client_name, redirect_uris = EXCLUDED.redirect_uris,
+         grant_types = EXCLUDED.grant_types, auth_method = EXCLUDED.auth_method, secret_hash = EXCLUDED.secret_hash,
+         allowed_scopes = EXCLUDED.allowed_scopes, tenant_id = EXCLUDED.tenant_id, service_roles = EXCLUDED.service_roles`,
+      [
+        c.clientId,
+        c.clientName,
+        c.redirectUris,
+        c.grantTypes,
+        c.tokenEndpointAuthMethod,
+        c.clientSecretHash ?? null,
+        c.allowedScopes,
+        c.tenantId ?? null,
+        c.serviceRoles,
+        c.createdAt,
+      ],
+    );
+  }
+}
+
+/* --- Authorization codes ----------------------------------------------------- */
+const toCode = (r: Row): AuthorizationCode => ({
+  codeHash: str(r['code_hash']),
+  clientId: str(r['client_id']),
+  tenantId: str(r['tenant_id']),
+  userId: str(r['user_id']),
+  redirectUri: str(r['redirect_uri']),
+  codeChallenge: str(r['code_challenge']),
+  scopes: r['scopes'] as Scope[],
+  resource: str(r['resource']),
+  expiresAt: r['expires_at'] as Date,
+  ...withOpt('consumedAt', optDate(r['consumed_at'])),
+  familyId: str(r['family_id']),
+});
+
+export class PgAuthorizationCodeRepository implements AuthorizationCodeRepository {
+  constructor(private readonly pool: Pool) {}
+  async save(c: AuthorizationCode) {
+    await this.pool.query(
+      `INSERT INTO authorization_codes (code_hash, client_id, tenant_id, user_id, redirect_uri, code_challenge, scopes,
+         resource, expires_at, family_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [
+        c.codeHash,
+        c.clientId,
+        c.tenantId,
+        c.userId,
+        c.redirectUri,
+        c.codeChallenge,
+        c.scopes,
+        c.resource,
+        c.expiresAt,
+        c.familyId,
+      ],
+    );
+  }
+  async consume(codeHash: string, at: Date): Promise<ConsumeCodeResult | null> {
+    const updated = await one(
+      this.pool,
+      'UPDATE authorization_codes SET consumed_at = $2 WHERE code_hash = $1 AND consumed_at IS NULL RETURNING *',
+      [codeHash, at],
+    );
+    if (updated) return { code: toCode(updated), alreadyConsumed: false };
+    const existing = await one(this.pool, 'SELECT * FROM authorization_codes WHERE code_hash = $1', [
+      codeHash,
+    ]);
+    return existing ? { code: toCode(existing), alreadyConsumed: true } : null;
+  }
+}
+
+/* --- Refresh tokens ---------------------------------------------------------- */
+const toRefresh = (r: Row): RefreshToken => ({
+  tokenHash: str(r['token_hash']),
+  familyId: str(r['family_id']),
+  clientId: str(r['client_id']),
+  tenantId: str(r['tenant_id']),
+  subject: str(r['subject']),
+  subjectKind: r['subject_kind'] as PrincipalKind,
+  scopes: r['scopes'] as Scope[],
+  resource: str(r['resource']),
+  createdAt: r['created_at'] as Date,
+  expiresAt: r['expires_at'] as Date,
+  ...withOpt('rotatedAt', optDate(r['rotated_at'])),
+  ...withOpt('revokedAt', optDate(r['revoked_at'])),
+});
+
+export class PgRefreshTokenRepository implements RefreshTokenRepository {
+  constructor(private readonly pool: Pool) {}
+  async save(t: RefreshToken) {
+    await this.pool.query(
+      `INSERT INTO refresh_tokens (token_hash, family_id, client_id, tenant_id, subject, subject_kind, scopes, resource,
+         created_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [
+        t.tokenHash,
+        t.familyId,
+        t.clientId,
+        t.tenantId,
+        t.subject,
+        t.subjectKind,
+        t.scopes,
+        t.resource,
+        t.createdAt,
+        t.expiresAt,
+      ],
+    );
+  }
+  async findByHash(tokenHash: string) {
+    const row = await one(this.pool, 'SELECT * FROM refresh_tokens WHERE token_hash = $1', [tokenHash]);
+    return row && toRefresh(row);
+  }
+  async markRotated(tokenHash: string, at: Date) {
+    const result = await this.pool.query(
+      'UPDATE refresh_tokens SET rotated_at = $2 WHERE token_hash = $1 AND rotated_at IS NULL AND revoked_at IS NULL',
+      [tokenHash, at],
+    );
+    return result.rowCount === 1;
+  }
+  async revokeFamily(familyId: string, at: Date) {
+    const result = await this.pool.query(
+      'UPDATE refresh_tokens SET revoked_at = $2 WHERE family_id = $1 AND revoked_at IS NULL',
+      [familyId, at],
+    );
+    return result.rowCount ?? 0;
+  }
+}
+
+/* --- Upstreams --------------------------------------------------------------- */
+const toUpstream = (r: Row): Upstream => ({
+  id: str(r['id']),
+  tenantId: str(r['tenant_id']),
+  namespace: str(r['namespace']),
+  displayName: str(r['display_name']),
+  url: str(r['url']),
+  enabled: r['enabled'] as boolean,
+  headers: r['headers'] as Record<string, string>,
+  defaultRiskLevel: r['default_risk_level'] as RiskLevel,
+  riskOverrides: r['risk_overrides'] as Record<string, RiskLevel>,
+  timeoutMs: r['timeout_ms'] as number,
+});
+
+export class PgUpstreamRepository implements UpstreamRepository {
+  constructor(private readonly pool: Pool) {}
+  async list(tenantId: string) {
+    const { rows } = await this.pool.query<Row>(
+      'SELECT * FROM upstreams WHERE tenant_id = $1 ORDER BY namespace',
+      [tenantId],
+    );
+    return rows.map(toUpstream);
+  }
+  async findById(tenantId: string, upstreamId: string) {
+    const row = await one(this.pool, 'SELECT * FROM upstreams WHERE tenant_id = $1 AND id = $2', [
+      tenantId,
+      upstreamId,
+    ]);
+    return row && toUpstream(row);
+  }
+  async findByNamespace(tenantId: string, namespace: string) {
+    const row = await one(this.pool, 'SELECT * FROM upstreams WHERE tenant_id = $1 AND namespace = $2', [
+      tenantId,
+      namespace,
+    ]);
+    return row && toUpstream(row);
+  }
+  async save(u: Upstream) {
+    await this.pool.query(
+      `INSERT INTO upstreams (id, tenant_id, namespace, display_name, url, enabled, headers, default_risk_level,
+         risk_overrides, timeout_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (id) DO UPDATE SET display_name = EXCLUDED.display_name, url = EXCLUDED.url, enabled = EXCLUDED.enabled,
+         headers = EXCLUDED.headers, default_risk_level = EXCLUDED.default_risk_level,
+         risk_overrides = EXCLUDED.risk_overrides, timeout_ms = EXCLUDED.timeout_ms`,
+      [
+        u.id,
+        u.tenantId,
+        u.namespace,
+        u.displayName,
+        u.url,
+        u.enabled,
+        JSON.stringify(u.headers),
+        u.defaultRiskLevel,
+        JSON.stringify(u.riskOverrides),
+        u.timeoutMs,
+      ],
+    );
+  }
+}
+
+/* --- Tool catalog ------------------------------------------------------------ */
+const toTool = (r: Row): ToolDefinition => ({
+  tenantId: str(r['tenant_id']),
+  upstreamId: str(r['upstream_id']),
+  name: str(r['name']),
+  remoteName: str(r['remote_name']),
+  ...withOpt('title', optStr(r['title'])),
+  description: str(r['description']),
+  inputSchema: r['input_schema'] as Record<string, unknown>,
+  riskLevel: r['risk_level'] as RiskLevel,
+  enabled: r['enabled'] as boolean,
+});
+
+const UPSERT_TOOL = `INSERT INTO tools (tenant_id, name, upstream_id, remote_name, title, description, input_schema, risk_level, enabled)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+  ON CONFLICT (tenant_id, name) DO UPDATE SET upstream_id = EXCLUDED.upstream_id, remote_name = EXCLUDED.remote_name,
+    title = EXCLUDED.title, description = EXCLUDED.description, input_schema = EXCLUDED.input_schema,
+    risk_level = EXCLUDED.risk_level, enabled = EXCLUDED.enabled`;
+
+const toolParams = (t: ToolDefinition) => [
+  t.tenantId,
+  t.name,
+  t.upstreamId,
+  t.remoteName,
+  t.title ?? null,
+  t.description,
+  JSON.stringify(t.inputSchema),
+  t.riskLevel,
+  t.enabled,
+];
+
+export class PgToolCatalogRepository implements ToolCatalogRepository {
+  constructor(private readonly pool: Pool) {}
+  async list(tenantId: string) {
+    const { rows } = await this.pool.query<Row>('SELECT * FROM tools WHERE tenant_id = $1 ORDER BY name', [
+      tenantId,
+    ]);
+    return rows.map(toTool);
+  }
+  async findByName(tenantId: string, name: string) {
+    const row = await one(this.pool, 'SELECT * FROM tools WHERE tenant_id = $1 AND name = $2', [
+      tenantId,
+      name,
+    ]);
+    return row && toTool(row);
+  }
+  async replaceForUpstream(tenantId: string, upstreamId: string, tools: readonly ToolDefinition[]) {
+    await withTransaction(this.pool, async (client) => {
+      await client.query('DELETE FROM tools WHERE tenant_id = $1 AND upstream_id = $2', [
+        tenantId,
+        upstreamId,
+      ]);
+      for (const tool of tools) await client.query(UPSERT_TOOL, toolParams(tool));
+    });
+  }
+  async save(tool: ToolDefinition) {
+    await this.pool.query(UPSERT_TOOL, toolParams(tool));
+  }
+}

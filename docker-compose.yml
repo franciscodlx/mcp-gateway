@@ -1,0 +1,76 @@
+# Entorno completo y "productivo" en local: Postgres (persistencia + auditoría), Redis (rate limit
+# distribuido), un servidor MCP interno de demo y el gateway. Solo el gateway se publica al host.
+#
+#   pnpm keys:generate > .data/jwt.pem   # una vez
+#   docker compose up -d --build
+
+name: mcp-gateway
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: mcp_gateway
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway-local-only
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - '127.0.0.1:7432:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U gateway -d mcp_gateway']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Sistema interno: NO se publica al host. Solo el gateway puede alcanzarlo.
+  upstream:
+    build: .
+    command: ['node', 'dist/demo/upstream/main.js']
+    environment:
+      PORT: '7401'
+      UPSTREAM_API_KEY: demo-upstream-key
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:7401/healthz >/dev/null || exit 1']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build: .
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      upstream: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      PORT: '7400'
+      PUBLIC_BASE_URL: http://localhost:7400
+      STORAGE_DRIVER: postgres
+      DATABASE_URL: postgres://gateway:gateway-local-only@postgres:5432/mcp_gateway
+      RATE_LIMIT_DRIVER: redis
+      REDIS_URL: redis://redis:6379
+      JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_signing_key
+      SEED_DEMO: 'true'
+      DEMO_UPSTREAM_URL: http://upstream:7401
+      LOG_LEVEL: info
+    secrets:
+      - jwt_signing_key
+    ports:
+      - '7400:7400'
+
+secrets:
+  jwt_signing_key:
+    file: ./.data/jwt.pem
+
+volumes:
+  pgdata:

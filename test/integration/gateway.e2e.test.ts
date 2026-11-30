@@ -1,0 +1,365 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  connectMcp,
+  createPkce,
+  discover,
+  HttpError,
+  loginAsUser,
+  registerClient,
+  textOf,
+  tokenRequest,
+} from '../../scripts/lib/agent-client.js';
+import { DEMO_PASSWORD, DEMO_SERVICE_CLIENT } from '../../src/main/demo-seed.js';
+import { MemoryAuditLog } from '../../src/infrastructure/persistence/memory/memory-audit-log.js';
+import { startStack, type Stack } from '../support/stack.js';
+
+let stack: Stack;
+
+beforeAll(async () => {
+  stack = await startStack();
+});
+afterAll(async () => {
+  await stack.close();
+});
+
+const login = (tenant: string, email: string, scope?: string) =>
+  loginAsUser(stack.mcp, { tenant, email, password: DEMO_PASSWORD, ...(scope ? { scope } : {}) });
+
+const adminGet = (path: string, token: string) =>
+  fetch(`${stack.base}/admin/v1${path}`, { headers: { authorization: `Bearer ${token}` } });
+
+describe('descubrimiento y metadatos OAuth', () => {
+  it('el recurso MCP responde 401 anunciando sus metadatos (RFC 9728)', async () => {
+    const response = await fetch(stack.mcp, { method: 'POST' });
+    expect(response.status).toBe(401);
+    expect(response.headers.get('www-authenticate')).toContain(
+      `resource_metadata="${stack.base}/.well-known/oauth-protected-resource/mcp"`,
+    );
+  });
+
+  it('publica un Authorization Server OAuth 2.1 (solo code + PKCE S256)', async () => {
+    const { as, resource } = await discover(stack.mcp);
+    expect(resource).toBe(stack.mcp);
+    const metadata = (await (
+      await fetch(`${stack.base}/.well-known/oauth-authorization-server`)
+    ).json()) as Record<string, unknown>;
+    expect(as.issuer).toBe(stack.base);
+    expect(metadata['response_types_supported']).toEqual(['code']);
+    expect(metadata['code_challenge_methods_supported']).toEqual(['S256']);
+    expect(metadata['grant_types_supported']).not.toContain('implicit');
+    expect(metadata['grant_types_supported']).not.toContain('password');
+  });
+});
+
+describe('flujo de autorización', () => {
+  const redirectUri = 'http://127.0.0.1:9999/cb';
+
+  it('rechaza registrar redirect_uri http fuera de loopback', async () => {
+    const { as } = await discover(stack.mcp);
+    await expect(registerClient(as, 'malo', 'http://evil.example.com/cb')).rejects.toMatchObject({
+      status: 400,
+      body: { error: 'invalid_redirect_uri' },
+    });
+  });
+
+  it('sin PKCE devuelve el error al cliente vía redirect', async () => {
+    const { as } = await discover(stack.mcp);
+    const { client_id } = await registerClient(as, 'sin-pkce', redirectUri);
+    const response = await fetch(
+      `${as.authorization_endpoint}?${new URLSearchParams({ response_type: 'code', client_id, redirect_uri: redirectUri, state: 's1' }).toString()}`,
+      { redirect: 'manual' },
+    );
+    expect(response.status).toBe(303);
+    const location = new URL(response.headers.get('location')!);
+    expect(location.searchParams.get('error')).toBe('invalid_request');
+    expect(location.searchParams.get('state')).toBe('s1');
+  });
+
+  it('con redirect_uri no registrado NO redirige (muestra error)', async () => {
+    const { as } = await discover(stack.mcp);
+    const { client_id } = await registerClient(as, 'redir', redirectUri);
+    const { challenge } = createPkce();
+    const response = await fetch(
+      `${as.authorization_endpoint}?${new URLSearchParams({
+        response_type: 'code',
+        client_id,
+        redirect_uri: 'https://atacante.example.com/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }).toString()}`,
+      { redirect: 'manual' },
+    );
+    expect(response.status).toBe(400);
+    expect(response.headers.get('location')).toBeNull();
+  });
+
+  it('credenciales inválidas o usuario deshabilitado no obtienen código', async () => {
+    await expect(
+      loginAsUser(stack.mcp, { tenant: 'acme', email: 'bob@acme.test', password: 'mala' }),
+    ).rejects.toBeInstanceOf(HttpError);
+    await expect(login('acme', 'dave@acme.test')).rejects.toMatchObject({ status: 401 });
+  });
+});
+
+describe('permisos por herramienta, usuario y tenant', () => {
+  it('cada usuario solo ve y usa lo que le corresponde', async () => {
+    const bob = await login('acme', 'bob@acme.test');
+    const mcp = await connectMcp(stack.mcp, bob.tokens.access_token);
+
+    const names = (await mcp.listTools()).tools.map((t) => t.name);
+    expect(names).toEqual(['finance.get_invoice', 'finance.list_overdue_invoices', 'hr.search_employees']);
+
+    const ok = await mcp.callTool({ name: 'hr.search_employees', arguments: { query: 'Ana' } });
+    expect(ok.isError).toBeFalsy();
+    expect(textOf(ok)).toContain('Ana Torres');
+    expect(textOf(ok)).not.toContain('salary');
+
+    const denied = await mcp.callTool({ name: 'hr.get_employee', arguments: { employeeId: 'E-100' } });
+    expect(denied.isError).toBe(true);
+    expect(textOf(denied)).toContain('[forbidden]');
+    await mcp.close();
+  });
+
+  it('aísla tenants aunque compartan el mismo upstream', async () => {
+    const frank = await login('globex', 'frank@globex.test');
+    const mcp = await connectMcp(stack.mcp, frank.tokens.access_token);
+    expect((await mcp.listTools()).tools.map((t) => t.name)).toEqual(['hr.search_employees']);
+    const result = await mcp.callTool({ name: 'hr.search_employees', arguments: { query: 'a' } });
+    expect(textOf(result)).toContain('Hank Scorpio');
+    expect(textOf(result)).not.toContain('Ana Torres');
+    await mcp.close();
+  });
+
+  it('los cambios de permisos surten efecto de inmediato sobre tokens vigentes', async () => {
+    const carol = await login('acme', 'carol@acme.test');
+    const mcp = await connectMcp(stack.mcp, carol.tokens.access_token);
+    expect((await mcp.listTools()).tools.length).toBeGreaterThan(0);
+
+    const alice = await login('acme', 'alice@acme.test', 'admin:write');
+    const response = await fetch(`${stack.base}/admin/v1/users/usr_carol/access`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${alice.tokens.access_token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ roles: [], grants: [] }),
+    });
+    expect(response.status).toBe(204);
+    expect((await mcp.listTools()).tools).toEqual([]);
+    await mcp.close();
+  });
+});
+
+describe('agentes de servicio (client_credentials)', () => {
+  it('obtiene token con secreto válido y opera con sus roles de servicio', async () => {
+    const { as } = await discover(stack.mcp);
+    const tokens = await tokenRequest(
+      as,
+      { grant_type: 'client_credentials' },
+      { id: DEMO_SERVICE_CLIENT.clientId, secret: DEMO_SERVICE_CLIENT.clientSecret },
+    );
+    expect(tokens.refresh_token).toBeUndefined();
+    const mcp = await connectMcp(stack.mcp, tokens.access_token);
+    expect((await mcp.listTools()).tools.map((t) => t.name)).toEqual([
+      'finance.get_invoice',
+      'finance.list_overdue_invoices',
+    ]);
+    await mcp.close();
+  });
+
+  it('rechaza un secreto incorrecto', async () => {
+    const { as } = await discover(stack.mcp);
+    await expect(
+      tokenRequest(
+        as,
+        { grant_type: 'client_credentials' },
+        { id: DEMO_SERVICE_CLIENT.clientId, secret: 'x' },
+      ),
+    ).rejects.toMatchObject({ status: 401, body: { error: 'invalid_client' } });
+  });
+});
+
+describe('API de administración y auditoría', () => {
+  it('exige rol admin y el scope adecuado', async () => {
+    const bob = await login('acme', 'bob@acme.test', 'tools:read audit:read');
+    expect((await adminGet('/audit', bob.tokens.access_token)).status).toBe(403);
+
+    const alice = await login('acme', 'alice@acme.test', 'tools:read');
+    const response = await adminGet('/audit', alice.tokens.access_token);
+    expect(response.status).toBe(403);
+    expect(response.headers.get('www-authenticate')).toContain('insufficient_scope');
+  });
+
+  it('expone eventos del propio tenant y detecta manipulación de la cadena', async () => {
+    const alice = await login('acme', 'alice@acme.test', 'audit:read');
+    const { events } = (await (await adminGet('/audit?limit=200', alice.tokens.access_token)).json()) as {
+      events: { tenantId: string; action: string }[];
+    };
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every((e) => e.tenantId === 'tnt_acme')).toBe(true);
+    expect(events.some((e) => e.action === 'tool.call')).toBe(true);
+
+    const verify = async () =>
+      (await (await adminGet('/audit/verify', alice.tokens.access_token)).json()) as { valid: boolean };
+    expect((await verify()).valid).toBe(true);
+
+    const auditLog = stack.container.repos.audit;
+    if (!(auditLog instanceof MemoryAuditLog)) throw new Error('El test requiere el log en memoria.');
+    auditLog.tamper('tnt_acme', 2, { outcome: 'success', reason: 'borrado' });
+    expect(await verify()).toMatchObject({
+      valid: false,
+      brokenAt: { sequence: 2, problem: 'hash_mismatch' },
+    });
+  });
+});
+
+describe('administración del catálogo y de accesos', () => {
+  let token: string;
+  const send = (method: string, path: string, body?: unknown) =>
+    fetch(`${stack.base}/admin/v1${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+  beforeAll(async () => {
+    token = (await login('acme', 'alice@acme.test', 'tools:read tools:call admin:write audit:read')).tokens
+      .access_token;
+  });
+
+  it('gestiona roles y valida su contenido', async () => {
+    const created = await send('PUT', '/roles/auditor', {
+      description: 'Lectura',
+      grants: [{ pattern: 'finance.get_*', effect: 'allow' }],
+    });
+    expect(created.status).toBe(200);
+    const { roles } = (await (await send('GET', '/roles')).json()) as { roles: { name: string }[] };
+    expect(roles.map((r) => r.name)).toContain('auditor');
+
+    expect((await send('PUT', '/roles/Inválido', { grants: [] })).status).toBe(400);
+    expect((await send('PUT', '/roles/x2', { grants: [{ pattern: 'a b', effect: 'allow' }] })).status).toBe(
+      400,
+    );
+    expect((await send('PUT', '/users/usr_bob/access', { roles: ['no-existe'], grants: [] })).status).toBe(
+      400,
+    );
+    expect((await send('PUT', '/users/usr_nadie/access', { roles: [], grants: [] })).status).toBe(404);
+  });
+
+  it('lista usuarios y upstreams sin exponer secretos', async () => {
+    const { users } = (await (await send('GET', '/users')).json()) as { users: Record<string, unknown>[] };
+    expect(users.length).toBeGreaterThan(0);
+    expect(users.every((u) => !('passwordHash' in u))).toBe(true);
+
+    const { upstreams } = (await (await send('GET', '/upstreams')).json()) as {
+      upstreams: Record<string, unknown>[];
+    };
+    expect(upstreams[0]).not.toHaveProperty('headers');
+    expect(upstreams[0]?.['authHeaders']).toEqual(['x-upstream-key']);
+  });
+
+  it('registra un upstream nuevo, sincroniza su catálogo y deja deshabilitado lo de riesgo alto', async () => {
+    const { upstreams } = (await (await send('GET', '/upstreams')).json()) as {
+      upstreams: { id: string; url: string; namespace: string }[];
+    };
+    const finance = upstreams.find((u) => u.namespace === 'finance')!;
+    const response = await send('POST', '/upstreams', {
+      namespace: 'tesoreria',
+      displayName: 'Tesorería',
+      url: finance.url,
+      headers: { 'x-upstream-key': 'demo-upstream-key' },
+      riskOverrides: { approve_payment: 'high' },
+    });
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { sync: { added: string[] } };
+    expect(body.sync.added).toContain('tesoreria.approve_payment');
+
+    const { tools } = (await (await send('GET', '/tools')).json()) as {
+      tools: { name: string; enabled: boolean }[];
+    };
+    expect(tools.find((t) => t.name === 'tesoreria.approve_payment')?.enabled).toBe(false);
+    expect(tools.find((t) => t.name === 'tesoreria.get_invoice')?.enabled).toBe(true);
+
+    expect(
+      (await send('POST', '/upstreams', { namespace: 'tesoreria', displayName: 'x', url: finance.url }))
+        .status,
+    ).toBe(409);
+    expect(
+      (await send('POST', '/upstreams', { namespace: 'X!', displayName: 'x', url: finance.url })).status,
+    ).toBe(400);
+    expect((await send('POST', `/upstreams/${finance.id}/sync`)).status).toBe(200);
+  });
+
+  it('habilita o reclasifica herramientas', async () => {
+    const response = await send('PATCH', '/tools/hr.update_salary', { enabled: true, riskLevel: 'high' });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ name: 'hr.update_salary', enabled: true });
+    expect((await send('PATCH', '/tools/hr.no_existe', { enabled: true })).status).toBe(404);
+    expect((await send('PATCH', '/tools/hr.update_salary', {})).status).toBe(400);
+  });
+
+  it('filtra la auditoría por acción y resultado', async () => {
+    const response = await send('GET', '/audit?action=admin.tool_updated&outcome=success&limit=5');
+    const { events } = (await response.json()) as { events: { action: string }[] };
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every((e) => e.action === 'admin.tool_updated')).toBe(true);
+  });
+});
+
+describe('ciclo de vida de tokens y endpoints auxiliares', () => {
+  it('revocar un refresh token invalida toda la sesión', async () => {
+    const session = await login('acme', 'bob@acme.test');
+    const revoke = await fetch(session.discovery.as.revocation_endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: session.clientId, token: session.tokens.refresh_token! }),
+    });
+    expect(revoke.status).toBe(200);
+    await expect(
+      tokenRequest(session.discovery.as, {
+        grant_type: 'refresh_token',
+        client_id: session.clientId,
+        refresh_token: session.tokens.refresh_token!,
+      }),
+    ).rejects.toMatchObject({ body: { error: 'invalid_grant' } });
+  });
+
+  it('si el usuario rechaza, el cliente recibe access_denied', async () => {
+    const { as, resource } = await discover(stack.mcp);
+    const redirectUri = 'http://127.0.0.1:9999/cb';
+    const { client_id } = await registerClient(as, 'rechazo', redirectUri);
+    const response = await fetch(as.authorization_endpoint, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        response_type: 'code',
+        client_id,
+        redirect_uri: redirectUri,
+        code_challenge: createPkce().challenge,
+        code_challenge_method: 'S256',
+        resource,
+        action: 'deny',
+      }),
+    });
+    expect(new URL(response.headers.get('location')!).searchParams.get('error')).toBe('access_denied');
+  });
+
+  it('rechaza grant_type no soportados y tokens Bearer inválidos', async () => {
+    const { as } = await discover(stack.mcp);
+    const { client_id } = await registerClient(as, 'grant', 'http://127.0.0.1:9999/cb');
+    await expect(tokenRequest(as, { grant_type: 'password', client_id })).rejects.toMatchObject({
+      body: { error: 'unsupported_grant_type' },
+    });
+    const response = await fetch(stack.mcp, { method: 'POST', headers: { authorization: 'Bearer basura' } });
+    expect(response.status).toBe(401);
+    expect(response.headers.get('www-authenticate')).toContain('invalid_token');
+  });
+
+  it('expone salud, readiness y JWKS; GET /mcp no aplica en modo stateless', async () => {
+    expect((await fetch(`${stack.base}/healthz`)).status).toBe(200);
+    expect(await (await fetch(`${stack.base}/readyz`)).json()).toMatchObject({ status: 'ready' });
+    const jwks = (await (await fetch(`${stack.base}/.well-known/jwks.json`)).json()) as { keys: unknown[] };
+    expect(jwks.keys).toHaveLength(1);
+    const alice = await login('acme', 'alice@acme.test');
+    const get = await fetch(stack.mcp, { headers: { authorization: `Bearer ${alice.tokens.access_token}` } });
+    expect(get.status).toBe(405);
+  });
+});
