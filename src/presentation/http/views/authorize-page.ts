@@ -44,6 +44,8 @@ const STYLE = `
   .row { display:flex; gap:8px; margin-top:20px; } button { flex:1; padding:10px; border-radius:8px; border:1px solid var(--line); font:inherit; font-weight:600; cursor:pointer; background:transparent; color:inherit; }
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   .error { color:var(--danger); background:color-mix(in srgb, var(--danger) 10%, transparent); padding:10px 12px; border-radius:8px; margin-bottom:12px; }
+  .or { text-align:center; color:var(--muted); font-size:13px; margin:14px 0 6px; }
+  button.sso { width:100%; }
   .hint { color:var(--muted); font-size:13px; border-top:1px solid var(--line); margin-top:20px; padding-top:12px; }
   code { font-size:12px; }
 `;
@@ -76,6 +78,8 @@ ${options.error ? `<div class="error" role="alert">${escapeHtml(options.error)}<
   <label for="email">Correo</label><input id="email" name="email" type="email" required value="${escapeHtml(options.values?.email ?? '')}" autocomplete="username">
   <label for="password">Contraseña</label><input id="password" name="password" type="password" required autocomplete="current-password">
   <div class="row"><button type="submit" name="action" value="deny" formnovalidate>Rechazar</button><button class="primary" type="submit" name="action" value="approve">Autorizar</button></div>
+  <div class="or">o</div>
+  <button class="sso" type="submit" name="action" value="sso" formnovalidate>Autorizar con el SSO de mi organización</button>
 </form>
 ${options.demoHint ? `<div class="hint">${options.demoHint}</div>` : ''}`,
   );

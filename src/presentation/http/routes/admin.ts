@@ -43,6 +43,24 @@ const decisionBody = z.object({
   note: z.string().trim().min(1).max(500).optional(),
 });
 const checkpointBody = z.object({ jws: z.string().min(20).max(4096) });
+const identityProviderBody = z.object({
+  displayName: z.string().min(1).max(100),
+  issuer: z.url(),
+  clientId: z.string().min(1).max(200),
+  clientSecret: z.string().min(1).max(500).optional(),
+  endpoints: z
+    .object({ authorizationEndpoint: z.url(), tokenEndpoint: z.url(), jwksUri: z.url() })
+    .partial()
+    .optional(),
+  scopes: z.array(z.string().min(1).max(100)).max(20).optional(),
+  allowedEmailDomains: z.array(z.string().min(1).max(253)).max(50).optional(),
+  groupsClaim: z.string().min(1).max(100).optional(),
+  roleMappings: z.record(z.string(), z.array(z.string()).max(20)).optional(),
+  jitProvisioning: z.boolean().optional(),
+  syncRoles: z.boolean().optional(),
+  enforceSso: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+});
 const auditFilter = z.object({
   action: z.string().optional(),
   outcome: z.enum(['success', 'denied', 'error', 'rate_limited', 'pending']).optional(),
@@ -56,7 +74,14 @@ const auditFilter = z.object({
 
 /** API REST de administración, siempre acotada al tenant del administrador autenticado. */
 export function adminRoutes(deps: HttpDependencies): Router {
-  const { manageAccess, manageCatalog, auditQueries, auditAnchoring, manageApprovals } = deps.useCases;
+  const {
+    manageAccess,
+    manageCatalog,
+    auditQueries,
+    auditAnchoring,
+    manageApprovals,
+    manageIdentityProvider,
+  } = deps.useCases;
   const router = Router();
   router.use(bearerAuth(deps.useCases.resolvePrincipal, resourceMetadataUrl(deps.settings)));
   router.use(express.json({ limit: '256kb' }));
@@ -144,6 +169,27 @@ export function adminRoutes(deps: HttpDependencies): Router {
   );
 
   router.get(
+    '/identity-provider',
+    handle(async (_req, res) => {
+      res.json(await manageIdentityProvider.get(principalOf(res)));
+    }),
+  );
+  router.put(
+    '/identity-provider',
+    handle(async (req, res) => {
+      const body = identityProviderBody.parse(req.body);
+      res.json(await manageIdentityProvider.configure(principalOf(res), stripUndefined(body)));
+    }),
+  );
+  router.delete(
+    '/identity-provider',
+    handle(async (_req, res) => {
+      await manageIdentityProvider.remove(principalOf(res));
+      res.status(204).end();
+    }),
+  );
+
+  router.get(
     '/roles',
     handle(async (_req, res) => {
       res.json({ roles: await manageAccess.listRoles(principalOf(res)) });
@@ -227,4 +273,13 @@ export function adminRoutes(deps: HttpDependencies): Router {
   );
 
   return router;
+}
+
+/** zod deja `undefined` en los opcionales ausentes; los casos de uso usan exactOptionalPropertyTypes. */
+function stripUndefined<T extends Record<string, unknown>>(
+  value: T,
+): { [K in keyof T]: Exclude<T[K], undefined> } {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as {
+    [K in keyof T]: Exclude<T[K], undefined>;
+  };
 }

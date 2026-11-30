@@ -1,6 +1,6 @@
 {
   "name": "mcp-gateway",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "MCP Gateway empresarial: puerta de entrada única para que agentes usen herramientas internas con OAuth 2.1, permisos por herramienta/usuario, auditoría, límites de uso y multi-tenant.",
   "type": "module",
@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "SEED_DEMO=true LOG_PRETTY=true tsx watch --env-file-if-exists=.env src/main/server.ts",
     "dev:upstream": "tsx watch demo/upstream/main.ts",
+    "dev:idp": "tsx watch demo/idp/main.ts",
     "start": "node --enable-source-maps dist/src/main/server.js",
     "start:upstream": "node dist/demo/upstream/main.js",
     "build": "tsc -p tsconfig.build.json",
@@ -21,6 +22,7 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:pg": "TEST_DATABASE_URL=${TEST_DATABASE_URL:-postgres://gateway:gateway-local-only@localhost:7432/mcp_gateway_test} vitest run test/integration/postgres.test.ts",
     "test:coverage": "vitest run --coverage",
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test",
     "db:migrate": "tsx --env-file-if-exists=.env src/main/migrate.ts",

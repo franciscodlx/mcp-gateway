@@ -45,12 +45,32 @@ services:
       timeout: 3s
       retries: 10
 
+  # IdP corporativo de demo (OIDC). Se publica porque el NAVEGADOR inicia sesión en él;
+  # el gateway le habla por la red interna (token + JWKS) usando el nombre del servicio.
+  idp:
+    build: .
+    command: ['node', 'dist/demo/idp/main.js']
+    environment:
+      PORT: '7402'
+      IDP_ISSUER: http://localhost:7402
+      IDP_CLIENT_ID: mcp-gateway
+      IDP_CLIENT_SECRET: demo-idp-secret-change-me
+      IDP_REDIRECT_URIS: http://localhost:7400/sso/callback
+    ports:
+      - '127.0.0.1:7402:7402'
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:7402/healthz >/dev/null || exit 1']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   gateway:
     build: .
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       upstream: { condition: service_healthy }
+      idp: { condition: service_healthy }
     environment:
       NODE_ENV: production
       PORT: '7400'
@@ -62,6 +82,8 @@ services:
       JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_signing_key
       SEED_DEMO: 'true'
       DEMO_UPSTREAM_URL: http://upstream:7401
+      DEMO_IDP_URL: http://localhost:7402
+      DEMO_IDP_INTERNAL_URL: http://idp:7402
       LOG_LEVEL: info
       APPROVAL_TTL_SECONDS: '900'
       # Checkpoints firmados de la auditoría a un volumen independiente de Postgres

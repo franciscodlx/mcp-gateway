@@ -1,9 +1,15 @@
 import { createServer, type Server } from 'node:http';
 import { type AddressInfo } from 'node:net';
+import { createDemoIdpApp } from '../../demo/idp/app.js';
 import { createDemoUpstreamApp } from '../../demo/upstream/app.js';
 import { loadConfig } from '../../src/main/config.js';
 import { buildContainer, type Container } from '../../src/main/container.js';
-import { DEMO_UPSTREAM_KEY, seedDemoData, syncDemoCatalogs } from '../../src/main/demo-seed.js';
+import {
+  DEMO_IDP_CLIENT,
+  DEMO_UPSTREAM_KEY,
+  seedDemoData,
+  syncDemoCatalogs,
+} from '../../src/main/demo-seed.js';
 import { createHttpApp } from '../../src/presentation/http/app.js';
 import { silentLogger } from './fixtures.js';
 
@@ -26,6 +32,7 @@ const closeServer = (server: Server) =>
 export interface Stack {
   readonly base: string;
   readonly mcp: string;
+  readonly idp: string;
   readonly container: Container;
   close(): Promise<void>;
 }
@@ -37,6 +44,14 @@ export async function startStack(): Promise<Stack> {
 
   const gateway = createServer();
   const base = await listen(gateway);
+
+  // El IdP corporativo de demo, que solo acepta volver al callback de este gateway.
+  const idp = createServer();
+  const idpBase = await listen(idp);
+  idp.on(
+    'request',
+    await createDemoIdpApp({ issuer: idpBase, ...DEMO_IDP_CLIENT, redirectUris: [`${base}/sso/callback`] }),
+  );
   const config = loadConfig({
     NODE_ENV: 'test',
     PUBLIC_BASE_URL: base,
@@ -46,17 +61,18 @@ export async function startStack(): Promise<Stack> {
     DEMO_UPSTREAM_URL: upstreamBase,
   });
   const container = await buildContainer(config, { logger: silentLogger });
-  await seedDemoData(container, upstreamBase);
+  await seedDemoData(container, { upstreamUrl: upstreamBase, idpUrl: idpBase });
   await syncDemoCatalogs(container);
   gateway.on('request', createHttpApp(container.http));
 
   return {
     base,
     mcp: `${base}/mcp`,
+    idp: idpBase,
     container,
     async close() {
       await container.close();
-      await Promise.all([closeServer(gateway), closeServer(upstream)]);
+      await Promise.all([closeServer(gateway), closeServer(upstream), closeServer(idp)]);
     },
   };
 }

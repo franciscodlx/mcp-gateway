@@ -3,10 +3,9 @@ import { isValidCodeChallenge } from '../../domain/oauth/pkce.js';
 import { isRedirectUriAllowed } from '../../domain/oauth/redirect-uri.js';
 import { type OAuthClient } from '../../domain/oauth/oauth-client.js';
 import { type AuthenticateUser } from '../auth/authenticate-user.js';
-import { type AuthorizationCodeRepository, type OAuthClientRepository } from '../ports/repositories.js';
+import { type OAuthClientRepository } from '../ports/repositories.js';
 import { type RequestContext } from '../ports/request-context.js';
-import { type SecretGenerator } from '../ports/security.js';
-import { type Clock, type IdGenerator } from '../ports/system.js';
+import { type AuthorizationCodeIssuer } from './authorization-code-issuer.js';
 import { AuthorizationRedirectError, OAuthError } from './oauth-error.js';
 import { type OAuthSettings } from './oauth-settings.js';
 
@@ -118,11 +117,7 @@ export class CompleteAuthorization {
     private readonly deps: {
       validate: ValidateAuthorizationRequest;
       authenticate: AuthenticateUser;
-      codes: AuthorizationCodeRepository;
-      secrets: SecretGenerator;
-      ids: IdGenerator;
-      clock: Clock;
-      settings: OAuthSettings;
+      codeIssuer: AuthorizationCodeIssuer;
     },
   ) {}
 
@@ -147,27 +142,7 @@ export class CompleteAuthorization {
       },
       ctx,
     );
-
-    const code = this.deps.secrets.generate(32);
-    const now = this.deps.clock.now();
-    await this.deps.codes.save({
-      codeHash: this.deps.secrets.hash(code),
-      clientId: request.client.clientId,
-      tenantId: user.tenantId,
-      userId: user.id,
-      redirectUri: request.redirectUri,
-      codeChallenge: request.codeChallenge,
-      scopes: request.scopes,
-      resource: request.resource,
-      expiresAt: new Date(now.getTime() + this.deps.settings.authorizationCodeTtlSeconds * 1000),
-      familyId: this.deps.ids.next(),
-    });
-
-    return buildRedirect(request.redirectUri, {
-      code,
-      state: request.state,
-      iss: this.deps.settings.issuer, // RFC 9207: mitiga ataques de mix-up.
-    });
+    return this.deps.codeIssuer.issue(request, user);
   }
 }
 

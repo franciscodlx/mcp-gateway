@@ -1,6 +1,8 @@
 import { type ManageApprovals } from '../../application/approvals/manage-approvals.js';
 import { type AuditAnchoring } from '../../application/audit/audit-anchoring.js';
 import { type AuditQueries } from '../../application/audit/audit-queries.js';
+import { type ManageIdentityProvider } from '../../application/admin/manage-identity-provider.js';
+import { type CompleteSsoLogin, type StartSsoLogin } from '../../application/auth/sso-login.js';
 import { type ManageAccess } from '../../application/admin/manage-access.js';
 import { type ManageCatalog } from '../../application/admin/manage-catalog.js';
 import { type ResolvePrincipal } from '../../application/auth/resolve-principal.js';
@@ -39,6 +41,9 @@ export interface HttpDependencies {
     readonly registerClient: RegisterClient;
     readonly validateAuthorization: ValidateAuthorizationRequest;
     readonly completeAuthorization: CompleteAuthorization;
+    readonly startSso: StartSsoLogin;
+    readonly completeSso: CompleteSsoLogin;
+    readonly manageIdentityProvider: ManageIdentityProvider;
     readonly clientAuthenticator: ClientAuthenticator;
     readonly exchangeCode: ExchangeAuthorizationCode;
     readonly refreshToken: RefreshAccessToken;

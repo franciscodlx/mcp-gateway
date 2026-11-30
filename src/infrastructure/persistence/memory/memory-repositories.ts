@@ -2,6 +2,9 @@ import {
   type ApprovalRepository,
   type AuthorizationCodeRepository,
   type ConsumeCodeResult,
+  type IdentityProviderRepository,
+  type SsoState,
+  type SsoStateRepository,
   type OAuthClientRepository,
   type RefreshTokenRepository,
   type RoleRepository,
@@ -18,6 +21,7 @@ import {
 } from '../../../domain/approval/approval-request.js';
 import { type ToolDefinition } from '../../../domain/catalog/tool.js';
 import { type Upstream } from '../../../domain/catalog/upstream.js';
+import { type IdentityProvider } from '../../../domain/identity/identity-provider.js';
 import { normalizeEmail, type User } from '../../../domain/identity/user.js';
 import { type AuthorizationCode, type RefreshToken } from '../../../domain/oauth/grants.js';
 import { type OAuthClient } from '../../../domain/oauth/oauth-client.js';
@@ -55,6 +59,11 @@ export class MemoryUserRepository implements UserRepository {
     const normalized = normalizeEmail(email);
     return Promise.resolve(
       [...this.items.values()].find((u) => u.tenantId === tenantId && u.email === normalized) ?? null,
+    );
+  }
+  findByExternalId(tenantId: string, externalId: string): Promise<User | null> {
+    return Promise.resolve(
+      [...this.items.values()].find((u) => u.tenantId === tenantId && u.externalId === externalId) ?? null,
     );
   }
   list(tenantId: string): Promise<User[]> {
@@ -237,5 +246,34 @@ export class MemoryApprovalRepository implements ApprovalRepository {
     return [...this.items.values()]
       .filter((r) => r.tenantId === tenantId)
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  }
+}
+
+export class MemoryIdentityProviderRepository implements IdentityProviderRepository {
+  private readonly items = new Map<string, IdentityProvider>();
+
+  findByTenant(tenantId: string): Promise<IdentityProvider | null> {
+    return Promise.resolve(this.items.get(tenantId) ?? null);
+  }
+  save(idp: IdentityProvider): Promise<void> {
+    this.items.set(idp.tenantId, idp);
+    return Promise.resolve();
+  }
+  delete(tenantId: string): Promise<boolean> {
+    return Promise.resolve(this.items.delete(tenantId));
+  }
+}
+
+export class MemorySsoStateRepository implements SsoStateRepository {
+  private readonly items = new Map<string, SsoState>();
+
+  save(state: SsoState): Promise<void> {
+    this.items.set(state.stateHash, state);
+    return Promise.resolve();
+  }
+  consume(stateHash: string, now: Date): Promise<SsoState | null> {
+    const state = this.items.get(stateHash);
+    this.items.delete(stateHash);
+    return Promise.resolve(state && state.expiresAt > now ? state : null);
   }
 }

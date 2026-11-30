@@ -184,4 +184,42 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX approval_requests_inbox_idx ON approval_requests (tenant_id, status, created_at DESC);
     `,
   },
+  {
+    version: '003_sso_federation',
+    sql: /* sql */ `
+      -- Usuarios solo-SSO (sin contraseña) y vínculo estable con la identidad del IdP.
+      ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+      ALTER TABLE users ADD COLUMN external_id text;
+      CREATE UNIQUE INDEX users_external_id_idx ON users (tenant_id, external_id) WHERE external_id IS NOT NULL;
+
+      CREATE TABLE identity_providers (
+        tenant_id               text PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        display_name            text NOT NULL,
+        issuer                  text NOT NULL,
+        authorization_endpoint  text NOT NULL,
+        token_endpoint          text NOT NULL,
+        jwks_uri                text NOT NULL,
+        client_id               text NOT NULL,
+        client_secret           text NOT NULL,
+        scopes                  text[] NOT NULL,
+        allowed_email_domains   text[] NOT NULL DEFAULT '{}',
+        groups_claim            text NOT NULL,
+        role_mappings           jsonb NOT NULL DEFAULT '{}',
+        jit_provisioning        boolean NOT NULL,
+        sync_roles              boolean NOT NULL,
+        enforce_sso             boolean NOT NULL,
+        enabled                 boolean NOT NULL
+      );
+
+      CREATE TABLE sso_states (
+        state_hash     text PRIMARY KEY,
+        tenant_id      text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        nonce          text NOT NULL,
+        code_verifier  text NOT NULL,
+        authorization_request  jsonb NOT NULL,
+        expires_at     timestamptz NOT NULL
+      );
+      CREATE INDEX sso_states_expires_idx ON sso_states (expires_at);
+    `,
+  },
 ];

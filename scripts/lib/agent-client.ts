@@ -91,6 +91,8 @@ export interface LoginInput {
   email: string;
   password: string;
   scope?: string;
+  /** `sso`: pulsa «Autorizar con el SSO de mi organización» y se autentica en el IdP. */
+  via?: 'password' | 'sso';
 }
 
 /**
@@ -120,20 +122,16 @@ export async function authorize(
   );
   if (page.status !== 200) throw new HttpError(page.status, await page.text());
 
-  const response = await fetch(discovery.as.authorization_endpoint, {
-    method: 'POST',
-    redirect: 'manual',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      ...params,
-      tenant: login.tenant,
-      email: login.email,
-      password: login.password,
-      action: 'approve',
-    }),
-  });
-  const location = response.headers.get('location');
-  if (response.status !== 303 || !location) throw new HttpError(response.status, await response.text());
+  const location =
+    login.via === 'sso'
+      ? await loginThroughIdp(discovery, params, login)
+      : await postForm(discovery.as.authorization_endpoint, {
+          ...params,
+          tenant: login.tenant,
+          email: login.email,
+          password: login.password,
+          action: 'approve',
+        });
 
   const callback = new URL(location);
   if (callback.searchParams.get('state') !== state) throw new Error('state no coincide (posible CSRF).');
@@ -142,6 +140,50 @@ export async function authorize(
   if (!code)
     throw new Error(`Autorización rechazada: ${callback.searchParams.get('error') ?? 'desconocido'}`);
   return { code, verifier: pkce.verifier };
+}
+
+/** POST de formulario sin seguir el redirect; devuelve el `Location`. */
+async function postForm(url: string, fields: Record<string, string>, expected = 303): Promise<string> {
+  const response = await fetch(url, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(fields),
+  });
+  const location = response.headers.get('location');
+  if (response.status !== expected || !location) throw new HttpError(response.status, await response.text());
+  return location;
+}
+
+/**
+ * Lo que hace el navegador en el login federado:
+ * gateway (/authorize, action=sso) → IdP (login) → gateway (/sso/callback) → redirect_uri del agente.
+ */
+async function loginThroughIdp(
+  discovery: Discovery,
+  params: Record<string, string>,
+  login: LoginInput,
+): Promise<string> {
+  const idpAuthorize = new URL(
+    await postForm(discovery.as.authorization_endpoint, { ...params, tenant: login.tenant, action: 'sso' }),
+  );
+  const page = await fetch(idpAuthorize);
+  if (page.status !== 200) throw new HttpError(page.status, await page.text());
+
+  const gatewayCallback = await postForm(
+    `${idpAuthorize.origin}${idpAuthorize.pathname}`,
+    {
+      ...Object.fromEntries(idpAuthorize.searchParams),
+      username: login.email,
+      password: login.password,
+      action: 'login',
+    },
+    302,
+  );
+  const back = await fetch(gatewayCallback, { redirect: 'manual' });
+  const location = back.headers.get('location');
+  if (back.status !== 303 || !location) throw new HttpError(back.status, await back.text());
+  return location;
 }
 
 export async function tokenRequest(

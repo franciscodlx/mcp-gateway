@@ -4,7 +4,10 @@ import { AuditAnchoring } from '../application/audit/audit-anchoring.js';
 import { AuditQueries } from '../application/audit/audit-queries.js';
 import { ManageAccess } from '../application/admin/manage-access.js';
 import { ManageCatalog } from '../application/admin/manage-catalog.js';
+import { ManageIdentityProvider } from '../application/admin/manage-identity-provider.js';
 import { AuthenticateUser } from '../application/auth/authenticate-user.js';
+import { CompleteSsoLogin, StartSsoLogin } from '../application/auth/sso-login.js';
+import { AuthorizationCodeIssuer } from '../application/oauth/authorization-code-issuer.js';
 import { PrincipalLoader } from '../application/auth/principal-loader.js';
 import { ResolvePrincipal } from '../application/auth/resolve-principal.js';
 import { SyncUpstreamCatalog } from '../application/catalog/sync-upstream-catalog.js';
@@ -25,6 +28,8 @@ import { type AnchorSink } from '../application/ports/checkpoints.js';
 import {
   type ApprovalRepository,
   type AuthorizationCodeRepository,
+  type IdentityProviderRepository,
+  type SsoStateRepository,
   type OAuthClientRepository,
   type RefreshTokenRepository,
   type RoleRepository,
@@ -44,6 +49,7 @@ import { ScryptPasswordHasher } from '../infrastructure/crypto/scrypt-password-h
 import { loadSigningKeys } from '../infrastructure/crypto/signing-keys.js';
 import { createPino, PinoLogger } from '../infrastructure/logging/pino-logger.js';
 import { McpUpstreamInvoker } from '../infrastructure/mcp/mcp-upstream-invoker.js';
+import { HttpOidcClient } from '../infrastructure/oidc/http-oidc-client.js';
 import { MemoryAuditLog } from '../infrastructure/persistence/memory/memory-audit-log.js';
 import * as mem from '../infrastructure/persistence/memory/memory-repositories.js';
 import { createPool, migrate, PostgresHealthCheck } from '../infrastructure/persistence/postgres/database.js';
@@ -56,7 +62,7 @@ import { SystemClock, UuidGenerator } from '../infrastructure/system/system.js';
 import { type HttpDependencies } from '../presentation/http/dependencies.js';
 import { type AppConfig } from './config.js';
 
-export const SERVER_INFO = { name: 'mcp-gateway', version: '0.2.0' } as const;
+export const SERVER_INFO = { name: 'mcp-gateway', version: '0.3.0' } as const;
 
 export interface Repositories {
   tenants: TenantRepository;
@@ -68,6 +74,8 @@ export interface Repositories {
   upstreams: UpstreamRepository;
   catalog: ToolCatalogRepository;
   approvals: ApprovalRepository;
+  identityProviders: IdentityProviderRepository;
+  ssoStates: SsoStateRepository;
   audit: AuditLog;
 }
 
@@ -116,6 +124,8 @@ export async function buildContainer(
       upstreams: new pgr.PgUpstreamRepository(pool),
       catalog: new pgr.PgToolCatalogRepository(pool),
       approvals: new pgr.PgApprovalRepository(pool),
+      identityProviders: new pgr.PgIdentityProviderRepository(pool),
+      ssoStates: new pgr.PgSsoStateRepository(pool),
       audit: new PostgresAuditLog(pool, clock, ids),
     };
   } else {
@@ -129,6 +139,8 @@ export async function buildContainer(
       upstreams: new mem.MemoryUpstreamRepository(),
       catalog: new mem.MemoryToolCatalogRepository(),
       approvals: new mem.MemoryApprovalRepository(),
+      identityProviders: new mem.MemoryIdentityProviderRepository(),
+      ssoStates: new mem.MemorySsoStateRepository(),
       audit: new MemoryAuditLog(clock, ids),
     };
   }
@@ -174,6 +186,9 @@ export async function buildContainer(
   const validateAuthorization = new ValidateAuthorizationRequest({ clients: repos.clients, settings });
   const authenticate = new AuthenticateUser({ ...repos, passwords, rateLimiter, audit, settings });
   const issuer = new TokenIssuer({ tokens, refreshTokens: repos.refreshTokens, secrets, clock, settings });
+  const oidc = new HttpOidcClient();
+  const codeIssuer = new AuthorizationCodeIssuer({ codes: repos.codes, secrets, ids, clock, settings });
+  const ssoDeps = { ...repos, validate: validateAuthorization, secrets, clock, settings };
   const grantDeps = { ...repos, principals, issuer, secrets, ids, clock, audit, settings };
   const sync = new SyncUpstreamCatalog({ ...repos, invoker, audit });
   const anchorSink = buildAnchorSink(config);
@@ -201,12 +216,11 @@ export async function buildContainer(
       completeAuthorization: new CompleteAuthorization({
         validate: validateAuthorization,
         authenticate,
-        codes: repos.codes,
-        secrets,
-        ids,
-        clock,
-        settings,
+        codeIssuer,
       }),
+      startSso: new StartSsoLogin(ssoDeps),
+      completeSso: new CompleteSsoLogin({ ...ssoDeps, oidc, codeIssuer, ids, audit }),
+      manageIdentityProvider: new ManageIdentityProvider({ ...repos, oidc, audit }),
       clientAuthenticator: new ClientAuthenticator({ clients: repos.clients, secrets }),
       exchangeCode: new ExchangeAuthorizationCode(grantDeps),
       refreshToken: new RefreshAccessToken(grantDeps),
@@ -266,4 +280,5 @@ function required(value: string | undefined, name: string): string {
 
 const DEMO_HINT = `<strong>Entorno demo</strong> · contraseña <code>Passw0rd!</code><br>
 <code>acme</code>: alice@acme.test (admin), bob@acme.test (analista), carol@acme.test (pagos), olga@acme.test (aprobadora)<br>
+SSO (<code>acme</code> → «Entrar con SSO»): nina@acme.test (alta automática), olga@acme.test<br>
 <code>globex</code>: eve@globex.test (admin), frank@globex.test (lector)`;

@@ -107,11 +107,16 @@ export function oauthRoutes(deps: HttpDependencies): Router {
       const params = readAuthorizationParams(req.body);
       const tenant = pickString(req.body, 'tenant') ?? '';
       const email = pickString(req.body, 'email') ?? '';
+      const action = pickString(req.body, 'action');
       try {
+        if (action === 'sso') {
+          res.redirect(303, await uc.startSso.execute({ params, tenantSlug: tenant }));
+          return;
+        }
         const location = await uc.completeAuthorization.execute(
           {
             params,
-            approved: pickString(req.body, 'action') === 'approve',
+            approved: action === 'approve',
             tenantSlug: tenant,
             email,
             password: pickString(req.body, 'password') ?? '',
@@ -134,6 +139,27 @@ export function oauthRoutes(deps: HttpDependencies): Router {
             );
           return;
         }
+        handleAuthorizeError(res, error);
+      }
+    }),
+  );
+
+  // Vuelta del IdP corporativo (login federado). Anónimo: se limita por IP.
+  router.get(
+    '/sso/callback',
+    ipThrottle(deps.rateLimiter, 'sso', { capacity: 30, refillPerMinute: 30 }),
+    handle(async (req, res) => {
+      try {
+        const location = await uc.completeSso.execute(
+          {
+            ...optional('state', pickString(req.query, 'state')),
+            ...optional('code', pickString(req.query, 'code')),
+            ...optional('error', pickString(req.query, 'error')),
+          },
+          contextOf(res),
+        );
+        res.redirect(303, location);
+      } catch (error) {
         handleAuthorizeError(res, error);
       }
     }),

@@ -47,6 +47,10 @@ const schema = z
     /** Siembra tenants/usuarios/upstreams de demostración al arrancar (idempotente). */
     SEED_DEMO: bool.default(false),
     DEMO_UPSTREAM_URL: z.url().default('http://localhost:7401'),
+    /** IdP OIDC demo: URL pública (la que abre el navegador y figura como issuer)… */
+    DEMO_IDP_URL: z.url().default('http://localhost:7402'),
+    /** …y URL de back-channel desde el gateway (en Docker, el nombre del servicio). */
+    DEMO_IDP_INTERNAL_URL: z.url().optional(),
   })
   .superRefine((env, ctx) => {
     if (env.STORAGE_DRIVER === 'postgres' && !env.DATABASE_URL) {

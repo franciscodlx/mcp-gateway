@@ -1,5 +1,7 @@
 export type AuditAction =
   | 'auth.login'
+  | 'auth.user_provisioned'
+  | 'auth.user_synced'
   | 'oauth.client_registered'
   | 'oauth.token_issued'
   | 'oauth.token_refreshed'
@@ -14,7 +16,9 @@ export type AuditAction =
   | 'admin.user_access_updated'
   | 'admin.upstream_registered'
   | 'admin.catalog_synced'
-  | 'admin.tool_updated';
+  | 'admin.tool_updated'
+  | 'admin.identity_provider_updated'
+  | 'admin.identity_provider_deleted';
 
 export type AuditOutcome = 'success' | 'denied' | 'error' | 'rate_limited' | 'pending';
 

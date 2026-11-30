@@ -7,7 +7,10 @@ export interface User {
   readonly tenantId: string;
   readonly email: string;
   readonly displayName: string;
-  readonly passwordHash: string;
+  /** Ausente en usuarios que solo entran por SSO (creados en su primer login federado). */
+  readonly passwordHash?: string;
+  /** Identidad en el IdP corporativo (`iss|sub`): vínculo estable aunque cambie el correo. */
+  readonly externalId?: string;
   readonly status: UserStatus;
   readonly roles: readonly string[];
   /** Excepciones por usuario (allow/deny) que se suman a las de sus roles. */

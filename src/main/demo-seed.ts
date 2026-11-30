@@ -11,12 +11,22 @@ export const DEMO_SERVICE_CLIENT = {
   clientSecret: 'demo-service-secret-change-me',
 };
 export const DEMO_UPSTREAM_KEY = 'demo-upstream-key';
+export const DEMO_IDP_CLIENT = { clientId: 'mcp-gateway', clientSecret: 'demo-idp-secret-change-me' };
+
+export interface DemoEndpoints {
+  /** Servidor MCP interno de demo. */
+  readonly upstreamUrl: string;
+  /** IdP OIDC demo: URL pública (issuer, navegador) e interna (back-channel del gateway). */
+  readonly idpUrl: string;
+  readonly idpInternalUrl?: string;
+}
 
 /**
  * Datos de demostración (idempotente). Dos tenants aislados que comparten el mismo
  * servidor MCP interno, para mostrar que la identidad y los permisos se resuelven por tenant.
  */
-export async function seedDemoData(container: Container, upstreamBaseUrl: string): Promise<void> {
+export async function seedDemoData(container: Container, endpoints: DemoEndpoints): Promise<void> {
+  const upstreamBaseUrl = endpoints.upstreamUrl;
   const { repos, passwords, secrets, logger } = container;
   const passwordHash = await passwords.hash(DEMO_PASSWORD);
   const now = new Date();
@@ -182,6 +192,31 @@ export async function seedDemoData(container: Container, upstreamBaseUrl: string
       tenantId: 'tnt_acme',
       serviceRoles: ['finance-analyst'],
       createdAt: now,
+    }),
+  );
+  const idpBack = (endpoints.idpInternalUrl ?? endpoints.idpUrl).replace(/\/+$/, '');
+  await ensure(repos.identityProviders.findByTenant('tnt_acme'), () =>
+    repos.identityProviders.save({
+      tenantId: 'tnt_acme',
+      displayName: 'Acme SSO (demo)',
+      issuer: endpoints.idpUrl.replace(/\/+$/, ''),
+      authorizationEndpoint: `${endpoints.idpUrl.replace(/\/+$/, '')}/authorize`,
+      tokenEndpoint: `${idpBack}/token`,
+      jwksUri: `${idpBack}/jwks`,
+      clientId: DEMO_IDP_CLIENT.clientId,
+      clientSecret: DEMO_IDP_CLIENT.clientSecret,
+      scopes: ['openid', 'email', 'profile'],
+      allowedEmailDomains: ['acme.test'],
+      groupsClaim: 'groups',
+      roleMappings: {
+        'hr-team': ['hr-analyst'],
+        finance: ['finance-analyst'],
+        approvers: ['approver'],
+      },
+      jitProvisioning: true,
+      syncRoles: true,
+      enforceSso: false,
+      enabled: true,
     }),
   );
   logger.info(created > 0 ? 'Datos demo sembrados' : 'Datos demo ya presentes', {

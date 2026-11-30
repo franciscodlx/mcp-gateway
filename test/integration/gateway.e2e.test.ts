@@ -447,3 +447,129 @@ describe('ciclo de vida de tokens y endpoints auxiliares', () => {
     expect(get.status).toBe(405);
   });
 });
+
+describe('login federado con el IdP corporativo (OIDC)', () => {
+  const sso = (email: string, scope?: string) =>
+    loginAsUser(stack.mcp, {
+      tenant: 'acme',
+      email,
+      password: DEMO_PASSWORD,
+      via: 'sso',
+      ...(scope ? { scope } : {}),
+    });
+  let adminToken: string;
+  const admin = (method: string, path: string, body?: unknown) =>
+    fetch(`${stack.base}/admin/v1${path}`, {
+      method,
+      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+  beforeAll(async () => {
+    adminToken = (await login('acme', 'alice@acme.test', 'admin:write audit:read')).tokens.access_token;
+  });
+
+  it('crea en su primer login a una persona del directorio y le da roles según sus grupos', async () => {
+    const nina = await sso('nina@acme.test');
+    const mcp = await connectMcp(stack.mcp, nina.tokens.access_token);
+    expect((await mcp.listTools()).tools.map((t) => t.name)).toContain('hr.search_employees');
+    await mcp.close();
+
+    const { users } = (await (await admin('GET', '/users')).json()) as {
+      users: { email: string; roles: string[]; externalId?: string }[];
+    };
+    expect(users.find((u) => u.email === 'nina@acme.test')).toMatchObject({
+      roles: ['hr-analyst'],
+      externalId: `${stack.idp}|idp-0003`,
+    });
+    const { events } = (await (await admin('GET', '/audit?action=auth.user_provisioned&limit=5')).json()) as {
+      events: { metadata: { email: string } }[];
+    };
+    expect(events[0]?.metadata.email).toBe('nina@acme.test');
+
+    // Segundo login: misma cuenta (vinculada por sub), sin duplicados.
+    await sso('nina@acme.test');
+    const again = (await (await admin('GET', '/users')).json()) as { users: { email: string }[] };
+    expect(again.users.filter((u) => u.email === 'nina@acme.test')).toHaveLength(1);
+  });
+
+  it('vincula una cuenta existente por correo verificado y sincroniza sus roles', async () => {
+    const olga = await sso('olga@acme.test', 'approvals:write');
+    const inbox = await adminGet('/approvals', olga.tokens.access_token);
+    expect(inbox.status).toBe(200);
+    const { users } = (await (await admin('GET', '/users')).json()) as {
+      users: { id: string; roles: string[]; externalId?: string }[];
+    };
+    expect(users.find((u) => u.id === 'usr_olga')).toMatchObject({
+      roles: ['approver'],
+      externalId: `${stack.idp}|idp-0002`,
+    });
+  });
+
+  it('rechaza correos sin verificar, dominios ajenos y contraseñas incorrectas en el IdP', async () => {
+    await expect(sso('pedro@acme.test')).rejects.toThrow(/access_denied/);
+    await expect(sso('mallory@contractor.test')).rejects.toThrow(/access_denied/);
+    await expect(
+      loginAsUser(stack.mcp, { tenant: 'acme', email: 'nina@acme.test', password: 'mala', via: 'sso' }),
+    ).rejects.toMatchObject({ status: 401 });
+
+    const { events } = (await (
+      await admin('GET', '/audit?action=auth.login&outcome=denied&limit=10')
+    ).json()) as {
+      events: { reason: string; metadata?: { method?: string } }[];
+    };
+    const reasons = events.filter((e) => e.metadata?.method === 'sso').map((e) => e.reason);
+    expect(reasons).toEqual(expect.arrayContaining(['email_not_verified', 'domain_not_allowed']));
+  });
+
+  it('un tenant sin IdP no ofrece SSO y un callback sin state válido no emite nada', async () => {
+    await expect(
+      loginAsUser(stack.mcp, {
+        tenant: 'globex',
+        email: 'eve@globex.test',
+        password: DEMO_PASSWORD,
+        via: 'sso',
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+    const forged = await fetch(`${stack.base}/sso/callback?state=inventado&code=x`, { redirect: 'manual' });
+    expect(forged.status).toBe(400);
+  });
+
+  it('administra el IdP: discovery, validación, SSO obligatorio con acceso de emergencia', async () => {
+    const view = (await (await admin('GET', '/identity-provider')).json()) as Record<string, unknown>;
+    expect(view).toMatchObject({ issuer: stack.idp, hasClientSecret: true });
+    expect(view).not.toHaveProperty('clientSecret');
+
+    const base = { displayName: 'Acme SSO', issuer: stack.idp, clientId: 'mcp-gateway' };
+    expect(
+      (await admin('PUT', '/identity-provider', { ...base, roleMappings: { 'it-admins': ['admin'] } }))
+        .status,
+    ).toBe(400);
+
+    // Solo issuer: los endpoints se obtienen por OpenID Connect Discovery.
+    const enforced = await admin('PUT', '/identity-provider', {
+      ...base,
+      allowedEmailDomains: ['acme.test'],
+      roleMappings: { 'hr-team': ['hr-analyst'], approvers: ['approver'], finance: ['finance-analyst'] },
+      jitProvisioning: true,
+      syncRoles: true,
+      enforceSso: true,
+    });
+    expect(enforced.status).toBe(200);
+    expect(await enforced.json()).toMatchObject({ enforceSso: true, tokenEndpoint: `${stack.idp}/token` });
+
+    await expect(login('acme', 'bob@acme.test')).rejects.toThrow(/exige iniciar sesión con SSO/);
+    await expect(login('acme', 'alice@acme.test')).resolves.toBeDefined(); // break-glass de admin
+    await expect(sso('nina@acme.test')).resolves.toBeDefined();
+    const { events } = (await (await admin('GET', '/audit?action=auth.login&limit=10')).json()) as {
+      events: { reason?: string; metadata?: { breakGlass?: boolean } }[];
+    };
+    expect(events.some((e) => e.reason === 'sso_required')).toBe(true);
+    expect(events.some((e) => e.metadata?.breakGlass === true)).toBe(true);
+
+    expect((await admin('PUT', '/identity-provider', { ...base, enforceSso: false })).status).toBe(200);
+    expect((await admin('DELETE', '/identity-provider')).status).toBe(204);
+    expect((await admin('GET', '/identity-provider')).status).toBe(404);
+    await expect(login('acme', 'bob@acme.test')).resolves.toBeDefined();
+  });
+});

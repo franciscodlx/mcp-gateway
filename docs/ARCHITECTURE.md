@@ -26,6 +26,17 @@ src/
 └── main/            Config (zod, fail-fast), raíz de composición, entrypoints
 ```
 
+## Login federado (SSO OIDC)
+
+```
+Agente ─/authorize─▶ Gateway (pantalla de consentimiento) ─«SSO»─▶ StartSsoLogin
+   guarda en servidor: state (hash, 1 uso) + nonce + PKCE + petición original del agente
+   ▶ navegador → IdP corporativo (login) → GET /sso/callback?code&state
+   ▶ CompleteSsoLogin: consume state → canjea code (Basic + PKCE) → valida ID token (JWKS, iss, aud, nonce)
+       → resolveSsoUser: sub vinculado | correo verificado + dominio permitido | alta JIT | rechazo
+       → grupos → roles (nunca admin) → auditoría → código del gateway → redirect_uri del agente
+```
+
 ## Pipeline de `tools/call`
 
 ```
@@ -52,14 +63,16 @@ así el modelo los entiende y puede reaccionar.
 - [ADR-004](adr/004-mcp-stateless.md) — Endpoint MCP stateless y pool de conexiones a upstreams.
 - [ADR-005](adr/005-aprobacion-humana.md) — Aprobación humana ligada a argumentos y de uso único.
 - [ADR-006](adr/006-anclaje-externo-de-auditoria.md) — Checkpoints firmados de la auditoría fuera de la base.
+- [ADR-007](adr/007-sso-federado-oidc.md) — Login federado OIDC por tenant (el gateway como Relying Party).
 
 ## Puntos de extensión
 
-| Necesidad                                           | Dónde                                                                    |
-| --------------------------------------------------- | ------------------------------------------------------------------------ |
-| SSO corporativo (OIDC/SAML) en lugar de contraseñas | `AuthenticateUser` (o un nuevo caso de uso que federe y emita el código) |
-| Secretos de upstream en Vault/KMS                   | `Upstream.headers` → resolver en `McpUpstreamInvoker`                    |
-| Exportar eventos de auditoría a SIEM                | Decorador de `AuditLog` que publique en una cola tras el `append`        |
-| Otro destino de anclaje (S3 Object Lock, Kafka…)    | Implementar `AnchorSink` y elegirlo en `main/container.ts`               |
-| Avisar a aprobadores (Slack, correo)                | Suscriptor del evento `tool.approval_requested` / puerto de notificación |
-| Otro almacenamiento / limitador                     | Implementar el puerto y elegirlo en `main/container.ts`                  |
+| Necesidad                                        | Dónde                                                                        |
+| ------------------------------------------------ | ---------------------------------------------------------------------------- |
+| Federación SAML (además de OIDC)                 | Nuevo adaptador junto a `OidcClient` + casos de uso `Start/CompleteSsoLogin` |
+| Desaprovisionar usuarios (SCIM)                  | Endpoint SCIM que cambie `User.status`; el `PrincipalLoader` ya lo respeta   |
+| Secretos de upstream en Vault/KMS                | `Upstream.headers` → resolver en `McpUpstreamInvoker`                        |
+| Exportar eventos de auditoría a SIEM             | Decorador de `AuditLog` que publique en una cola tras el `append`            |
+| Otro destino de anclaje (S3 Object Lock, Kafka…) | Implementar `AnchorSink` y elegirlo en `main/container.ts`                   |
+| Avisar a aprobadores (Slack, correo)             | Suscriptor del evento `tool.approval_requested` / puerto de notificación     |
+| Otro almacenamiento / limitador                  | Implementar el puerto y elegirlo en `main/container.ts`                      |

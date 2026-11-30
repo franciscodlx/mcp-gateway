@@ -10,7 +10,11 @@ async function main(): Promise<void> {
   const { logger } = container;
 
   if (config.SEED_DEMO) {
-    await seedDemoData(container, config.DEMO_UPSTREAM_URL);
+    await seedDemoData(container, {
+      upstreamUrl: config.DEMO_UPSTREAM_URL,
+      idpUrl: config.DEMO_IDP_URL,
+      ...(config.DEMO_IDP_INTERNAL_URL ? { idpInternalUrl: config.DEMO_IDP_INTERNAL_URL } : {}),
+    });
     await syncDemoCatalogs(container);
   }
 

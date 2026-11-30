@@ -2,6 +2,9 @@ import {
   type ApprovalRepository,
   type AuthorizationCodeRepository,
   type ConsumeCodeResult,
+  type IdentityProviderRepository,
+  type SsoState,
+  type SsoStateRepository,
   type OAuthClientRepository,
   type RefreshTokenRepository,
   type RoleRepository,
@@ -19,7 +22,9 @@ import {
 import { type Scope } from '../../../domain/access/scopes.js';
 import { type RiskLevel, type ToolDefinition } from '../../../domain/catalog/tool.js';
 import { type Upstream } from '../../../domain/catalog/upstream.js';
+import { type IdentityProvider } from '../../../domain/identity/identity-provider.js';
 import { normalizeEmail, type User, type UserStatus } from '../../../domain/identity/user.js';
+import { type AuthorizationParams } from '../../../application/oauth/authorize.js';
 import { type AuthorizationCode, type RefreshToken } from '../../../domain/oauth/grants.js';
 import {
   type ClientAuthMethod,
@@ -79,7 +84,8 @@ const toUser = (r: Row): User => ({
   tenantId: str(r['tenant_id']),
   email: str(r['email']),
   displayName: str(r['display_name']),
-  passwordHash: str(r['password_hash']),
+  ...withOpt('passwordHash', optStr(r['password_hash'])),
+  ...withOpt('externalId', optStr(r['external_id'])),
   status: r['status'] as UserStatus,
   roles: r['roles'] as string[],
   grants: r['grants'] as ToolGrant[],
@@ -101,6 +107,13 @@ export class PgUserRepository implements UserRepository {
     ]);
     return row && toUser(row);
   }
+  async findByExternalId(tenantId: string, externalId: string) {
+    const row = await one(this.pool, 'SELECT * FROM users WHERE tenant_id = $1 AND external_id = $2', [
+      tenantId,
+      externalId,
+    ]);
+    return row && toUser(row);
+  }
   async list(tenantId: string) {
     const { rows } = await this.pool.query<Row>('SELECT * FROM users WHERE tenant_id = $1 ORDER BY email', [
       tenantId,
@@ -109,19 +122,21 @@ export class PgUserRepository implements UserRepository {
   }
   async save(u: User) {
     await this.pool.query(
-      `INSERT INTO users (tenant_id, id, email, display_name, password_hash, status, roles, grants)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      `INSERT INTO users (tenant_id, id, email, display_name, password_hash, status, roles, grants, external_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (tenant_id, id) DO UPDATE SET email = EXCLUDED.email, display_name = EXCLUDED.display_name,
-         password_hash = EXCLUDED.password_hash, status = EXCLUDED.status, roles = EXCLUDED.roles, grants = EXCLUDED.grants`,
+         password_hash = EXCLUDED.password_hash, status = EXCLUDED.status, roles = EXCLUDED.roles,
+         grants = EXCLUDED.grants, external_id = EXCLUDED.external_id`,
       [
         u.tenantId,
         u.id,
         normalizeEmail(u.email),
         u.displayName,
-        u.passwordHash,
+        u.passwordHash ?? null,
         u.status,
         u.roles,
         JSON.stringify(u.grants),
+        u.externalId ?? null,
       ],
     );
   }
@@ -524,5 +539,96 @@ export class PgApprovalRepository implements ApprovalRepository {
       ],
     );
     return (result.rowCount ?? 0) > 0;
+  }
+}
+
+/* --- Identity providers ------------------------------------------------------ */
+const toIdentityProvider = (r: Row): IdentityProvider => ({
+  tenantId: str(r['tenant_id']),
+  displayName: str(r['display_name']),
+  issuer: str(r['issuer']),
+  authorizationEndpoint: str(r['authorization_endpoint']),
+  tokenEndpoint: str(r['token_endpoint']),
+  jwksUri: str(r['jwks_uri']),
+  clientId: str(r['client_id']),
+  clientSecret: str(r['client_secret']),
+  scopes: r['scopes'] as string[],
+  allowedEmailDomains: r['allowed_email_domains'] as string[],
+  groupsClaim: str(r['groups_claim']),
+  roleMappings: r['role_mappings'] as Record<string, string[]>,
+  jitProvisioning: r['jit_provisioning'] as boolean,
+  syncRoles: r['sync_roles'] as boolean,
+  enforceSso: r['enforce_sso'] as boolean,
+  enabled: r['enabled'] as boolean,
+});
+
+export class PgIdentityProviderRepository implements IdentityProviderRepository {
+  constructor(private readonly pool: Pool) {}
+  async findByTenant(tenantId: string) {
+    const row = await one(this.pool, 'SELECT * FROM identity_providers WHERE tenant_id = $1', [tenantId]);
+    return row && toIdentityProvider(row);
+  }
+  async save(i: IdentityProvider) {
+    await this.pool.query(
+      `INSERT INTO identity_providers (tenant_id, display_name, issuer, authorization_endpoint, token_endpoint,
+         jwks_uri, client_id, client_secret, scopes, allowed_email_domains, groups_claim, role_mappings,
+         jit_provisioning, sync_roles, enforce_sso, enabled)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+       ON CONFLICT (tenant_id) DO UPDATE SET display_name = EXCLUDED.display_name, issuer = EXCLUDED.issuer,
+         authorization_endpoint = EXCLUDED.authorization_endpoint, token_endpoint = EXCLUDED.token_endpoint,
+         jwks_uri = EXCLUDED.jwks_uri, client_id = EXCLUDED.client_id, client_secret = EXCLUDED.client_secret,
+         scopes = EXCLUDED.scopes, allowed_email_domains = EXCLUDED.allowed_email_domains,
+         groups_claim = EXCLUDED.groups_claim, role_mappings = EXCLUDED.role_mappings,
+         jit_provisioning = EXCLUDED.jit_provisioning, sync_roles = EXCLUDED.sync_roles,
+         enforce_sso = EXCLUDED.enforce_sso, enabled = EXCLUDED.enabled`,
+      [
+        i.tenantId,
+        i.displayName,
+        i.issuer,
+        i.authorizationEndpoint,
+        i.tokenEndpoint,
+        i.jwksUri,
+        i.clientId,
+        i.clientSecret,
+        i.scopes,
+        i.allowedEmailDomains,
+        i.groupsClaim,
+        JSON.stringify(i.roleMappings),
+        i.jitProvisioning,
+        i.syncRoles,
+        i.enforceSso,
+        i.enabled,
+      ],
+    );
+  }
+  async delete(tenantId: string) {
+    const result = await this.pool.query('DELETE FROM identity_providers WHERE tenant_id = $1', [tenantId]);
+    return (result.rowCount ?? 0) > 0;
+  }
+}
+
+/* --- SSO states -------------------------------------------------------------- */
+export class PgSsoStateRepository implements SsoStateRepository {
+  constructor(private readonly pool: Pool) {}
+  async save(s: SsoState) {
+    await this.pool.query(
+      `INSERT INTO sso_states (state_hash, tenant_id, nonce, code_verifier, authorization_request, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [s.stateHash, s.tenantId, s.nonce, s.codeVerifier, JSON.stringify(s.authorization), s.expiresAt],
+    );
+    // Limpieza oportunista de estados abandonados (el usuario nunca volvió del IdP).
+    await this.pool.query("DELETE FROM sso_states WHERE expires_at < now() - interval '1 hour'");
+  }
+  async consume(stateHash: string, now: Date) {
+    const row = await one(this.pool, 'DELETE FROM sso_states WHERE state_hash = $1 RETURNING *', [stateHash]);
+    if (!row || (row['expires_at'] as Date) <= now) return null;
+    return {
+      stateHash: str(row['state_hash']),
+      tenantId: str(row['tenant_id']),
+      nonce: str(row['nonce']),
+      codeVerifier: str(row['code_verifier']),
+      authorization: row['authorization_request'] as AuthorizationParams,
+      expiresAt: row['expires_at'] as Date,
+    };
   }
 }

@@ -3,6 +3,7 @@ import { type Principal } from '../../src/domain/access/principal.js';
 import { type Role } from '../../src/domain/access/role.js';
 import { ALL_SCOPES, type Scope } from '../../src/domain/access/scopes.js';
 import { type ToolDefinition } from '../../src/domain/catalog/tool.js';
+import { type IdentityProvider } from '../../src/domain/identity/identity-provider.js';
 import { type Tenant } from '../../src/domain/tenancy/tenant.js';
 
 const noop = () => undefined;
@@ -74,3 +75,23 @@ export function aTenant(overrides: Partial<Tenant> = {}): Tenant {
     ...overrides,
   };
 }
+
+export const anIdp = (overrides: Partial<IdentityProvider> = {}): IdentityProvider => ({
+  tenantId: 'tnt_a',
+  displayName: 'IdP',
+  issuer: 'https://idp.test',
+  authorizationEndpoint: 'https://idp.test/authorize',
+  tokenEndpoint: 'https://idp.test/token',
+  jwksUri: 'https://idp.test/jwks',
+  clientId: 'gw',
+  clientSecret: 's',
+  scopes: ['openid', 'email'],
+  allowedEmailDomains: ['acme.test'],
+  groupsClaim: 'groups',
+  roleMappings: { hr: ['hr-analyst'], fin: ['finance-analyst', 'hr-analyst'] },
+  jitProvisioning: true,
+  syncRoles: true,
+  enforceSso: false,
+  enabled: true,
+  ...overrides,
+});

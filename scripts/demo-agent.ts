@@ -182,6 +182,30 @@ async function main(): Promise<void> {
     `El checkpoint coincide con la base: ${anchored.valid ? 'sí' : anchored.problem}`,
   );
 
+  title('8. SSO corporativo (OIDC) — alta automática, grupos → roles y reglas de confianza');
+  const nina = await loginAsUser(MCP, {
+    tenant: 'acme',
+    email: 'nina@acme.test',
+    password: PASSWORD,
+    via: 'sso',
+  });
+  ok(
+    'Nina inició sesión en el IdP de Acme; el gateway validó su ID token y la creó (grupo hr-team → hr-analyst)',
+  );
+  const ninaMcp = await connectMcp(MCP, nina.tokens.access_token);
+  info(`Ve: ${(await ninaMcp.listTools()).tools.map((t) => t.name).join(', ')}`);
+  await call(ninaMcp, 'hr.search_employees', { query: 'Ana' });
+  await ninaMcp.close();
+  for (const email of ['pedro@acme.test', 'mallory@contractor.test']) {
+    try {
+      await loginAsUser(MCP, { tenant: 'acme', email, password: PASSWORD, via: 'sso' });
+      no(`${email} no debería haber entrado`);
+    } catch (error) {
+      no(`${email} → ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  info('↑ correo sin verificar / dominio ajeno: el gateway rechaza aunque el IdP los haya autenticado');
+
   await Promise.all([bob.mcp.close(), carol.mcp.close(), frank.mcp.close(), svcMcp.close()]);
   console.log('\nListo. Explora más con el MCP Inspector o la API /admin/v1 (ver README).\n');
 }

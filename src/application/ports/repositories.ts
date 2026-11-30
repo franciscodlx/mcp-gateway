@@ -2,7 +2,9 @@ import { type Role, type ToolGrant } from '../../domain/access/role.js';
 import { type ApprovalRequest, type ApprovalStatus } from '../../domain/approval/approval-request.js';
 import { type ToolDefinition } from '../../domain/catalog/tool.js';
 import { type Upstream } from '../../domain/catalog/upstream.js';
+import { type IdentityProvider } from '../../domain/identity/identity-provider.js';
 import { type User } from '../../domain/identity/user.js';
+import { type AuthorizationParams } from '../oauth/authorize.js';
 import { type AuthorizationCode, type RefreshToken } from '../../domain/oauth/grants.js';
 import { type OAuthClient } from '../../domain/oauth/oauth-client.js';
 import { type Tenant } from '../../domain/tenancy/tenant.js';
@@ -21,6 +23,7 @@ export interface TenantRepository {
 export interface UserRepository {
   findById(tenantId: string, userId: string): Promise<User | null>;
   findByEmail(tenantId: string, email: string): Promise<User | null>;
+  findByExternalId(tenantId: string, externalId: string): Promise<User | null>;
   list(tenantId: string): Promise<User[]>;
   save(user: User): Promise<void>;
   updateAccess(
@@ -94,4 +97,30 @@ export interface ApprovalRepository {
    * Garantiza que una aprobación se decida y se consuma exactamente una vez.
    */
   transition(next: ApprovalRequest, expected: ApprovalStatus): Promise<boolean>;
+}
+
+export interface IdentityProviderRepository {
+  findByTenant(tenantId: string): Promise<IdentityProvider | null>;
+  save(idp: IdentityProvider): Promise<void>;
+  delete(tenantId: string): Promise<boolean>;
+}
+
+/**
+ * Login SSO en curso: lo que hay que recordar entre la ida al IdP y la vuelta al callback.
+ * Se guarda en servidor (no en cookies) y se consume una sola vez.
+ */
+export interface SsoState {
+  readonly stateHash: string;
+  readonly tenantId: string;
+  readonly nonce: string;
+  readonly codeVerifier: string;
+  /** La petición /authorize original del agente, para retomarla al volver. */
+  readonly authorization: AuthorizationParams;
+  readonly expiresAt: Date;
+}
+
+export interface SsoStateRepository {
+  save(state: SsoState): Promise<void>;
+  /** Devuelve y elimina el estado de forma atómica; null si no existe o venció. */
+  consume(stateHash: string, now: Date): Promise<SsoState | null>;
 }
