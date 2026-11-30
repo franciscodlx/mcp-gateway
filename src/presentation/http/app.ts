@@ -2,6 +2,7 @@ import express, { type Express } from 'express';
 import helmet from 'helmet';
 import { requestContextMiddleware } from './context.js';
 import { type HttpDependencies } from './dependencies.js';
+import { apiCors } from './middleware/cors.js';
 import { errorHandler } from './middleware/error-handler.js';
 import { adminRoutes } from './routes/admin.js';
 import { healthRoutes } from './routes/health.js';
@@ -42,6 +43,10 @@ export function createHttpApp(deps: HttpDependencies): Express {
     });
     next();
   });
+
+  const cors = apiCors(deps.corsAllowedOrigins);
+  const mcpPath = new URL(deps.settings.resource).pathname;
+  app.use(['/.well-known', '/register', '/token', '/revoke', mcpPath, '/admin/v1'], cors);
 
   app.use(healthRoutes(deps));
   app.use(wellKnownRoutes(deps));

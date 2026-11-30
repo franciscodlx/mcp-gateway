@@ -1,6 +1,6 @@
 {
   "name": "mcp-gateway",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "MCP Gateway empresarial: puerta de entrada única para que agentes usen herramientas internas con OAuth 2.1, permisos por herramienta/usuario, auditoría, límites de uso y multi-tenant.",
   "type": "module",
@@ -27,6 +27,7 @@
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test",
     "db:migrate": "tsx --env-file-if-exists=.env src/main/migrate.ts",
     "demo": "tsx scripts/demo-agent.ts",
+    "keys:master": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('base64'))\"",
     "keys:generate": "tsx scripts/generate-signing-key.ts",
     "up": "docker compose up -d --build",
     "down": "docker compose down"

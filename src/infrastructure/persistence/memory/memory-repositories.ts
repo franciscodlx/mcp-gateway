@@ -37,6 +37,9 @@ const key = (...parts: string[]) => parts.join('\u0000');
 export class MemoryTenantRepository implements TenantRepository {
   private readonly items = new Map<string, Tenant>();
 
+  list(): Promise<Tenant[]> {
+    return Promise.resolve([...this.items.values()]);
+  }
   findById(id: string): Promise<Tenant | null> {
     return Promise.resolve(this.items.get(id) ?? null);
   }

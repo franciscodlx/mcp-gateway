@@ -206,6 +206,55 @@ async function main(): Promise<void> {
   }
   info('↑ correo sin verificar / dominio ajeno: el gateway rechaza aunque el IdP los haya autenticado');
 
+  title('9. Secretos fuera de la base — Vault, cifrado y aislamiento por tenant');
+  const admin = await loginAsUser(MCP, {
+    tenant: 'acme',
+    email: 'alice@acme.test',
+    password: PASSWORD,
+    scope: 'admin:write',
+  });
+  const adminHeaders = {
+    authorization: `Bearer ${admin.tokens.access_token}`,
+    'content-type': 'application/json',
+  };
+  const patchFinance = (headers: Record<string, string>) =>
+    fetch(`${GATEWAY}/admin/v1/upstreams/ups_acme_finance`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ headers }),
+    });
+  const ready = (await (await fetch(`${GATEWAY}/readyz`)).json()) as { checks: { name: string }[] };
+  if (ready.checks.some((c) => c.name === 'vault')) {
+    const rotated = await patchFinance({
+      'x-upstream-key': 'vault:secret/mcp-gateway/tnt_acme/finance#upstream_key',
+    });
+    const view = (await rotated.json()) as { secretSources: Record<string, string> };
+    (rotated.ok ? ok : no)(`Credencial de Finanzas → Vault (${JSON.stringify(view.secretSources)})`);
+    const svc2 = await tokenRequest(
+      discovery.as,
+      { grant_type: 'client_credentials', scope: 'tools:call' },
+      { id: 'svc-reporting-bot', secret: 'demo-service-secret-change-me' },
+    );
+    const svc2Mcp = await connectMcp(MCP, svc2.access_token);
+    await call(svc2Mcp, 'finance.get_invoice', { invoiceId: 'INV-2026-003' });
+    info('↑ el gateway leyó la credencial de Vault al conectar; la base solo guarda la referencia');
+    await svc2Mcp.close();
+  } else {
+    info('Vault no configurado en esta instancia (usa docker compose para verlo).');
+  }
+  const { upstreams } = (await (
+    await fetch(`${GATEWAY}/admin/v1/upstreams`, { headers: adminHeaders })
+  ).json()) as {
+    upstreams: { namespace: string; secretSources: Record<string, string> }[];
+  };
+  for (const u of upstreams) info(`Upstream ${u.namespace}: ${JSON.stringify(u.secretSources)}`);
+  for (const value of ['env:DATABASE_URL', 'vault:secret/mcp-gateway/tnt_globex/hr#key']) {
+    const res = await patchFinance({ 'x-upstream-key': value });
+    const body = (await res.json()) as { error_description?: string };
+    no(`${value} → ${res.status} ${body.error_description ?? ''}`);
+  }
+  info('↑ un admin no puede apuntar a secretos del gateway ni de otro tenant');
+
   await Promise.all([bob.mcp.close(), carol.mcp.close(), frank.mcp.close(), svcMcp.close()]);
   console.log('\nListo. Explora más con el MCP Inspector o la API /admin/v1 (ver README).\n');
 }

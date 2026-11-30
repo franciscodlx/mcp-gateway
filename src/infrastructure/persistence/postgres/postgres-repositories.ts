@@ -61,6 +61,10 @@ const toTenant = (r: Row): Tenant => ({
 
 export class PgTenantRepository implements TenantRepository {
   constructor(private readonly pool: Pool) {}
+  async list() {
+    const { rows } = await this.pool.query<Row>('SELECT * FROM tenants ORDER BY slug');
+    return rows.map(toTenant);
+  }
   async findById(id: string) {
     const row = await one(this.pool, 'SELECT * FROM tenants WHERE id = $1', [id]);
     return row && toTenant(row);

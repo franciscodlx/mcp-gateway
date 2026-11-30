@@ -4,16 +4,23 @@ import {
   assertValidIdentityProvider,
   type IdentityProvider,
 } from '../../domain/identity/identity-provider.js';
+import {
+  IDP_CLIENT_SECRET_PURPOSE,
+  secretSourceOf,
+  type SecretSource,
+} from '../../domain/secrets/secret-ref.js';
 import { NotFoundError, ValidationError } from '../../domain/shared/errors.js';
 import { actorOf } from '../shared/audit-actor.js';
 import { type AuditLog } from '../ports/audit-log.js';
 import { type OidcClient, type OidcEndpoints } from '../ports/oidc.js';
 import { type IdentityProviderRepository } from '../ports/repositories.js';
+import { type SecretProtector } from '../secrets/secret-protector.js';
 import { requireAdmin } from './admin-guard.js';
 
 /** Vista pública: nunca devuelve el secreto del cliente OIDC. */
 export type IdentityProviderView = Omit<IdentityProvider, 'clientSecret'> & {
   readonly hasClientSecret: boolean;
+  readonly clientSecretSource: SecretSource;
 };
 
 export interface ConfigureIdentityProviderInput {
@@ -40,6 +47,7 @@ export class ManageIdentityProvider {
       identityProviders: IdentityProviderRepository;
       oidc: OidcClient;
       audit: AuditLog;
+      secretProtector: SecretProtector;
     },
   ) {}
 
@@ -53,7 +61,13 @@ export class ManageIdentityProvider {
   async configure(admin: Principal, input: ConfigureIdentityProviderInput): Promise<IdentityProviderView> {
     requireAdmin(admin, Scopes.adminWrite);
     const current = await this.deps.identityProviders.findByTenant(admin.tenantId);
-    const clientSecret = input.clientSecret ?? current?.clientSecret;
+    const clientSecret =
+      input.clientSecret !== undefined
+        ? this.deps.secretProtector.protect(input.clientSecret, {
+            tenantId: admin.tenantId,
+            purpose: IDP_CLIENT_SECRET_PURPOSE,
+          })
+        : current?.clientSecret;
     if (!clientSecret) throw new ValidationError('clientSecret es obligatorio al configurar el IdP.');
 
     const endpoints = await this.resolveEndpoints(input);
@@ -130,5 +144,9 @@ export class ManageIdentityProvider {
 }
 
 function toView({ clientSecret, ...idp }: IdentityProvider): IdentityProviderView {
-  return { ...idp, hasClientSecret: clientSecret.length > 0 };
+  return {
+    ...idp,
+    hasClientSecret: clientSecret.length > 0,
+    clientSecretSource: secretSourceOf(clientSecret),
+  };
 }

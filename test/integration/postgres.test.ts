@@ -28,7 +28,9 @@ describe.skipIf(!url)('adaptadores Postgres', () => {
       '003_sso_federation',
     ]);
     expect(await migrate(pool, silentLogger)).toEqual([]); // idempotente
-    await new pgr.PgTenantRepository(pool).save(aTenant());
+    const tenants = new pgr.PgTenantRepository(pool);
+    await tenants.save(aTenant());
+    expect((await tenants.list()).map((t) => t.id)).toEqual(['tnt_a']);
   });
   afterAll(async () => {
     await pool.end();

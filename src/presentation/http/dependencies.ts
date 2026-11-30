@@ -36,6 +36,8 @@ export interface HttpDependencies {
   /** HTML con credenciales demo que se muestra en el login (solo entornos de prueba). */
   readonly demoHint?: string;
   readonly trustProxy: boolean;
+  /** Orígenes de navegador admitidos en las APIs (`*` = cualquiera; seguro con Bearer tokens). */
+  readonly corsAllowedOrigins: readonly string[];
   readonly useCases: {
     readonly resolvePrincipal: ResolvePrincipal;
     readonly registerClient: RegisterClient;

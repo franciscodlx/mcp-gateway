@@ -24,6 +24,15 @@ const upstreamBody = z.object({
   riskOverrides: z.record(z.string(), riskSchema).optional(),
   timeoutMs: z.number().int().optional(),
 });
+const upstreamPatch = z
+  .object({
+    displayName: z.string().min(1).max(100).optional(),
+    url: z.url().optional(),
+    enabled: z.boolean().optional(),
+    timeoutMs: z.number().int().optional(),
+    headers: z.record(z.string().min(1).max(100), z.string().min(1).max(4096)).optional(),
+  })
+  .refine((p) => Object.keys(p).length > 0, 'Nada que actualizar.');
 const toolPatch = z
   .object({
     enabled: z.boolean().optional(),
@@ -243,6 +252,13 @@ export function adminRoutes(deps: HttpDependencies): Router {
           ...(timeoutMs ? { timeoutMs } : {}),
         }),
       );
+    }),
+  );
+  router.patch(
+    '/upstreams/:id',
+    handle(async (req, res) => {
+      const patch = stripUndefined(upstreamPatch.parse(req.body));
+      res.json(await manageCatalog.updateUpstream(principalOf(res), String(req.params['id']), patch));
     }),
   );
   router.post(

@@ -573,3 +573,88 @@ describe('login federado con el IdP corporativo (OIDC)', () => {
     await expect(login('acme', 'bob@acme.test')).resolves.toBeDefined();
   });
 });
+
+describe('clientes MCP de navegador (CORS)', () => {
+  const origin = 'http://localhost:6274'; // MCP Inspector
+
+  it('el preflight de /mcp responde sin exigir token y permite Authorization', async () => {
+    const res = await fetch(stack.mcp, {
+      method: 'OPTIONS',
+      headers: {
+        origin,
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'authorization, content-type, mcp-protocol-version',
+      },
+    });
+    expect(res.status).toBe(204);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    expect(res.headers.get('access-control-allow-headers')).toContain('authorization');
+  });
+
+  it('el 401 expone WWW-Authenticate y el descubrimiento se puede leer cross-origin', async () => {
+    const res = await fetch(stack.mcp, {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('access-control-expose-headers')).toContain('WWW-Authenticate');
+
+    const prm = await fetch(`${stack.base}/.well-known/oauth-protected-resource/mcp`, {
+      headers: { origin },
+    });
+    expect(prm.headers.get('access-control-allow-origin')).toBe('*');
+    expect(prm.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+    expect(prm.headers.get('access-control-allow-credentials')).toBeNull();
+  });
+
+  it('la pantalla de login no se expone a otros orígenes', async () => {
+    const res = await fetch(`${stack.base}/authorize`, { headers: { origin } });
+    expect(res.headers.get('access-control-allow-origin')).toBeNull();
+  });
+});
+
+describe('credenciales de upstreams fuera de la base', () => {
+  let token: string;
+  const patch = (body: unknown) =>
+    fetch(`${stack.base}/admin/v1/upstreams/ups_acme_finance`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  beforeAll(async () => {
+    token = (await login('acme', 'alice@acme.test', 'admin:write')).tokens.access_token;
+  });
+
+  it('rota la credencial a una referencia y el upstream sigue funcionando', async () => {
+    process.env['MCPGW_SECRET_TNT_ACME_FINANCE_KEY'] = 'demo-upstream-key';
+    const res = await patch({ headers: { 'x-upstream-key': 'env:MCPGW_SECRET_TNT_ACME_FINANCE_KEY' } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ secretSources: { 'x-upstream-key': 'env' } });
+
+    const svc = await tokenRequest(
+      (await discover(stack.mcp)).as,
+      { grant_type: 'client_credentials', scope: 'tools:call' },
+      { id: DEMO_SERVICE_CLIENT.clientId, secret: DEMO_SERVICE_CLIENT.clientSecret },
+    );
+    const mcp = await connectMcp(stack.mcp, svc.access_token);
+    const result = await mcp.callTool({
+      name: 'finance.get_invoice',
+      arguments: { invoiceId: 'INV-2026-003' },
+    });
+    expect(result.isError).toBeFalsy();
+    await mcp.close();
+  });
+
+  it('rechaza referencias a secretos de otro tenant o del propio gateway', async () => {
+    for (const value of [
+      'env:DATABASE_URL',
+      'vault:secret/mcp-gateway/tnt_globex/hr#key',
+      'enc:v1:x:a.b.c',
+    ]) {
+      expect((await patch({ headers: { 'x-upstream-key': value } })).status, value).toBe(400);
+    }
+    expect((await patch({})).status).toBe(400);
+  });
+});

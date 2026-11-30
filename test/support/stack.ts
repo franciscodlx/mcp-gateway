@@ -58,6 +58,8 @@ export async function startStack(): Promise<Stack> {
     STORAGE_DRIVER: 'memory',
     RATE_LIMIT_DRIVER: 'memory',
     SEED_DEMO: 'true',
+    // La suite hace decenas de logins desde 127.0.0.1; el freno real se prueba aparte.
+    LOGIN_ATTEMPTS_BURST: '500',
     DEMO_UPSTREAM_URL: upstreamBase,
   });
   const container = await buildContainer(config, { logger: silentLogger });

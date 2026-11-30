@@ -15,6 +15,7 @@ import { type Tenant } from '../../domain/tenancy/tenant.js';
  */
 
 export interface TenantRepository {
+  list(): Promise<Tenant[]>;
   findById(id: string): Promise<Tenant | null>;
   findBySlug(slug: string): Promise<Tenant | null>;
   save(tenant: Tenant): Promise<void>;

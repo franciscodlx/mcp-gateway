@@ -18,7 +18,9 @@ export type AuditAction =
   | 'admin.catalog_synced'
   | 'admin.tool_updated'
   | 'admin.identity_provider_updated'
-  | 'admin.identity_provider_deleted';
+  | 'admin.identity_provider_deleted'
+  | 'admin.upstream_updated'
+  | 'admin.secrets_sealed';
 
 export type AuditOutcome = 'success' | 'denied' | 'error' | 'rate_limited' | 'pending';
 

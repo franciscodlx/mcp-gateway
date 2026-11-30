@@ -7,6 +7,8 @@ import { ManageCatalog } from '../application/admin/manage-catalog.js';
 import { ManageIdentityProvider } from '../application/admin/manage-identity-provider.js';
 import { AuthenticateUser } from '../application/auth/authenticate-user.js';
 import { CompleteSsoLogin, StartSsoLogin } from '../application/auth/sso-login.js';
+import { SealStoredSecrets } from '../application/secrets/seal-stored-secrets.js';
+import { SecretProtector } from '../application/secrets/secret-protector.js';
 import { AuthorizationCodeIssuer } from '../application/oauth/authorization-code-issuer.js';
 import { PrincipalLoader } from '../application/auth/principal-loader.js';
 import { ResolvePrincipal } from '../application/auth/resolve-principal.js';
@@ -50,6 +52,9 @@ import { loadSigningKeys } from '../infrastructure/crypto/signing-keys.js';
 import { createPino, PinoLogger } from '../infrastructure/logging/pino-logger.js';
 import { McpUpstreamInvoker } from '../infrastructure/mcp/mcp-upstream-invoker.js';
 import { HttpOidcClient } from '../infrastructure/oidc/http-oidc-client.js';
+import { AesGcmSealer } from '../infrastructure/secrets/aes-gcm-sealer.js';
+import { CompositeSecretResolver } from '../infrastructure/secrets/composite-secret-resolver.js';
+import { VaultHealthCheck, VaultKvClient } from '../infrastructure/secrets/vault-kv-client.js';
 import { MemoryAuditLog } from '../infrastructure/persistence/memory/memory-audit-log.js';
 import * as mem from '../infrastructure/persistence/memory/memory-repositories.js';
 import { createPool, migrate, PostgresHealthCheck } from '../infrastructure/persistence/postgres/database.js';
@@ -62,7 +67,7 @@ import { SystemClock, UuidGenerator } from '../infrastructure/system/system.js';
 import { type HttpDependencies } from '../presentation/http/dependencies.js';
 import { type AppConfig } from './config.js';
 
-export const SERVER_INFO = { name: 'mcp-gateway', version: '0.3.0' } as const;
+export const SERVER_INFO = { name: 'mcp-gateway', version: '0.4.0' } as const;
 
 export interface Repositories {
   tenants: TenantRepository;
@@ -88,6 +93,8 @@ export interface Container {
   readonly secrets: NodeSecretGenerator;
   readonly sync: SyncUpstreamCatalog;
   readonly anchoring: AuditAnchoring;
+  /** Cifra credenciales heredadas en claro (solo si hay llave maestra). */
+  readonly sealSecrets?: SealStoredSecrets;
   close(): Promise<void>;
 }
 
@@ -167,7 +174,43 @@ export async function buildContainer(
   if (!config.jwtPrivateKeyPem) {
     logger.warn('Usando clave de firma efímera: los tokens se invalidan al reiniciar (solo desarrollo).');
   }
-  const invoker = new McpUpstreamInvoker(logger, SERVER_INFO);
+  // --- Secretos -------------------------------------------------------------------
+  const sealer = config.secretsMasterKey
+    ? AesGcmSealer.fromBase64(
+        config.secretsMasterKey,
+        (config.SECRETS_PREVIOUS_MASTER_KEYS ?? '').split(',').filter(Boolean),
+      )
+    : undefined;
+  const vault =
+    config.VAULT_ADDR && config.vaultToken
+      ? new VaultKvClient({
+          address: config.VAULT_ADDR,
+          token: config.vaultToken,
+          ...(config.VAULT_NAMESPACE ? { namespace: config.VAULT_NAMESPACE } : {}),
+        })
+      : undefined;
+  if (vault && config.VAULT_ADDR) healthChecks.push(new VaultHealthCheck(config.VAULT_ADDR));
+  const secretPolicy = { vaultTenantRoot: config.VAULT_TENANT_ROOT };
+  const secretResolver = new CompositeSecretResolver({
+    policy: secretPolicy,
+    allowPlaintext: config.allowPlaintextSecrets,
+    clock,
+    cacheTtlMs: config.SECRETS_CACHE_TTL_SECONDS * 1000,
+    ...(sealer ? { sealer } : {}),
+    ...(vault ? { vault } : {}),
+  });
+  const secretProtector = new SecretProtector({
+    allowPlaintext: config.allowPlaintextSecrets,
+    policy: secretPolicy,
+    ...(sealer ? { sealer } : {}),
+  });
+  if (!sealer && !config.allowPlaintextSecrets) {
+    logger.warn(
+      'Sin SECRETS_MASTER_KEY: las credenciales nuevas solo se aceptan como referencias vault:/env:.',
+    );
+  }
+
+  const invoker = new McpUpstreamInvoker(logger, SERVER_INFO, secretResolver);
   closers.push(() => invoker.close());
 
   const settings: OAuthSettings = {
@@ -177,7 +220,10 @@ export async function buildContainer(
     refreshTokenTtlSeconds: config.REFRESH_TOKEN_TTL_SECONDS,
     authorizationCodeTtlSeconds: config.AUTH_CODE_TTL_SECONDS,
     allowDynamicRegistration: config.ALLOW_DYNAMIC_CLIENT_REGISTRATION,
-    loginQuota: { capacity: 20, refillPerMinute: 10 },
+    loginQuota: {
+      capacity: config.LOGIN_ATTEMPTS_BURST,
+      refillPerMinute: Math.max(1, Math.floor(config.LOGIN_ATTEMPTS_BURST / 2)),
+    },
   };
 
   // --- Casos de uso ---------------------------------------------------------------
@@ -186,7 +232,7 @@ export async function buildContainer(
   const validateAuthorization = new ValidateAuthorizationRequest({ clients: repos.clients, settings });
   const authenticate = new AuthenticateUser({ ...repos, passwords, rateLimiter, audit, settings });
   const issuer = new TokenIssuer({ tokens, refreshTokens: repos.refreshTokens, secrets, clock, settings });
-  const oidc = new HttpOidcClient();
+  const oidc = new HttpOidcClient({ secrets: secretResolver });
   const codeIssuer = new AuthorizationCodeIssuer({ codes: repos.codes, secrets, ids, clock, settings });
   const ssoDeps = { ...repos, validate: validateAuthorization, secrets, clock, settings };
   const grantDeps = { ...repos, principals, issuer, secrets, ids, clock, audit, settings };
@@ -208,6 +254,7 @@ export async function buildContainer(
     rateLimiter,
     tokens,
     trustProxy: config.TRUST_PROXY,
+    corsAllowedOrigins: config.CORS_ALLOWED_ORIGINS,
     ...(config.SEED_DEMO ? { demoHint: DEMO_HINT } : {}),
     useCases: {
       resolvePrincipal: new ResolvePrincipal({ tokens, principals }),
@@ -220,7 +267,7 @@ export async function buildContainer(
       }),
       startSso: new StartSsoLogin(ssoDeps),
       completeSso: new CompleteSsoLogin({ ...ssoDeps, oidc, codeIssuer, ids, audit }),
-      manageIdentityProvider: new ManageIdentityProvider({ ...repos, oidc, audit }),
+      manageIdentityProvider: new ManageIdentityProvider({ ...repos, oidc, audit, secretProtector }),
       clientAuthenticator: new ClientAuthenticator({ clients: repos.clients, secrets }),
       exchangeCode: new ExchangeAuthorizationCode(grantDeps),
       refreshToken: new RefreshAccessToken(grantDeps),
@@ -239,7 +286,7 @@ export async function buildContainer(
       }),
       manageApprovals: new ManageApprovals({ approvals: repos.approvals, audit, clock }),
       manageAccess: new ManageAccess({ ...repos, audit }),
-      manageCatalog: new ManageCatalog({ ...repos, sync, ids, audit }),
+      manageCatalog: new ManageCatalog({ ...repos, sync, ids, audit, secretProtector }),
       auditQueries: new AuditQueries({ audit }),
       auditAnchoring: anchoring,
     },
@@ -254,6 +301,7 @@ export async function buildContainer(
     secrets,
     sync,
     anchoring,
+    ...(sealer ? { sealSecrets: new SealStoredSecrets({ ...repos, sealer, audit }) } : {}),
     async close() {
       for (const close of closers.reverse()) await close().catch(() => undefined);
     },

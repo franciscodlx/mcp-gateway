@@ -1,7 +1,8 @@
 # Entorno completo y "productivo" en local: Postgres (persistencia + auditoría), Redis (rate limit
 # distribuido), un servidor MCP interno de demo y el gateway. Solo el gateway se publica al host.
 #
-#   pnpm keys:generate > .data/jwt.pem   # una vez
+#   pnpm keys:generate > .data/jwt.pem                  # una vez
+#   pnpm -s keys:master > .data/secrets-master.key      # una vez
 #   docker compose up -d --build
 
 name: mcp-gateway
@@ -45,6 +46,32 @@ services:
       timeout: 3s
       retries: 10
 
+  # Gestor de secretos. Modo dev (en memoria, token raíz fijo): SOLO para la demo.
+  vault:
+    image: hashicorp/vault:1.18
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    cap_add: [IPC_LOCK]
+    ports:
+      - '127.0.0.1:7820:8200'
+    healthcheck:
+      test: ['CMD', 'vault', 'status', '-address=http://127.0.0.1:8200']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Siembra la credencial demo del upstream de Finanzas de Acme en Vault (KV v2).
+  vault-init:
+    image: hashicorp/vault:1.18
+    depends_on:
+      vault: { condition: service_healthy }
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: dev-root-token
+    command: ['vault', 'kv', 'put', 'secret/mcp-gateway/tnt_acme/finance', 'upstream_key=demo-upstream-key']
+    restart: 'no'
+
   # IdP corporativo de demo (OIDC). Se publica porque el NAVEGADOR inicia sesión en él;
   # el gateway le habla por la red interna (token + JWKS) usando el nombre del servicio.
   idp:
@@ -71,6 +98,7 @@ services:
       redis: { condition: service_healthy }
       upstream: { condition: service_healthy }
       idp: { condition: service_healthy }
+      vault-init: { condition: service_completed_successfully }
     environment:
       NODE_ENV: production
       PORT: '7400'
@@ -86,6 +114,10 @@ services:
       DEMO_IDP_INTERNAL_URL: http://idp:7402
       LOG_LEVEL: info
       APPROVAL_TTL_SECONDS: '900'
+      # Credenciales fuera de la base: cifrado con llave maestra + referencias a Vault.
+      SECRETS_MASTER_KEY_FILE: /run/secrets/secrets_master_key
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: dev-root-token
       # Checkpoints firmados de la auditoría a un volumen independiente de Postgres
       # (en producción: webhook a un SIEM o bucket con object lock).
       AUDIT_ANCHOR_SINK: file
@@ -95,12 +127,15 @@ services:
       - anchors:/anchors
     secrets:
       - jwt_signing_key
+      - secrets_master_key
     ports:
       - '7400:7400'
 
 secrets:
   jwt_signing_key:
     file: ./.data/jwt.pem
+  secrets_master_key:
+    file: ./.data/secrets-master.key
 
 volumes:
   pgdata:

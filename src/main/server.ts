@@ -15,8 +15,13 @@ async function main(): Promise<void> {
       idpUrl: config.DEMO_IDP_URL,
       ...(config.DEMO_IDP_INTERNAL_URL ? { idpInternalUrl: config.DEMO_IDP_INTERNAL_URL } : {}),
     });
-    await syncDemoCatalogs(container);
   }
+  // Antes de usar cualquier credencial: cifra las heredadas en claro (idempotente).
+  if (container.sealSecrets) {
+    const sealed = await container.sealSecrets.execute();
+    if (sealed > 0) logger.info('Credenciales en claro cifradas con la llave maestra', { sealed });
+  }
+  if (config.SEED_DEMO) await syncDemoCatalogs(container);
 
   const app = createHttpApp(container.http);
   const server: Server = app.listen(config.PORT, config.HOST, () => {

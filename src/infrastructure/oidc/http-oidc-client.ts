@@ -1,6 +1,8 @@
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { type OidcClient, type OidcEndpoints } from '../../application/ports/oidc.js';
+import { type SecretResolver } from '../../application/ports/secrets.js';
 import { type ExternalIdentity, type IdentityProvider } from '../../domain/identity/identity-provider.js';
+import { IDP_CLIENT_SECRET_PURPOSE } from '../../domain/secrets/secret-ref.js';
 import { AuthenticationError, UpstreamError } from '../../domain/shared/errors.js';
 
 /** Algoritmos asimétricos aceptados para ID tokens (nunca `none` ni HMAC con el secreto). */
@@ -10,7 +12,9 @@ const ID_TOKEN_ALGS = ['RS256', 'PS256', 'ES256', 'ES384', 'EdDSA'];
 export class HttpOidcClient implements OidcClient {
   private readonly jwks = new Map<string, JWTVerifyGetKey>();
 
-  constructor(private readonly options: { timeoutMs?: number; fetchFn?: typeof fetch } = {}) {}
+  constructor(
+    private readonly options: { timeoutMs?: number; fetchFn?: typeof fetch; secrets?: SecretResolver } = {},
+  ) {}
 
   async discover(issuer: string): Promise<OidcEndpoints> {
     const url = `${issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
@@ -32,8 +36,14 @@ export class HttpOidcClient implements OidcClient {
     idp: IdentityProvider,
     input: { code: string; redirectUri: string; codeVerifier: string },
   ): Promise<string> {
+    const clientSecret = this.options.secrets
+      ? await this.options.secrets.resolve(idp.clientSecret, {
+          tenantId: idp.tenantId,
+          purpose: IDP_CLIENT_SECRET_PURPOSE,
+        })
+      : idp.clientSecret;
     const basic = Buffer.from(
-      `${encodeURIComponent(idp.clientId)}:${encodeURIComponent(idp.clientSecret)}`,
+      `${encodeURIComponent(idp.clientId)}:${encodeURIComponent(clientSecret)}`,
     ).toString('base64');
     const response = await this.fetch(idp.tokenEndpoint, {
       method: 'POST',

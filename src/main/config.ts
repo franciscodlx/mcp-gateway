@@ -10,6 +10,16 @@ const schema = z
     HOST: z.string().default('0.0.0.0'),
     PUBLIC_BASE_URL: z.url().default('http://localhost:7400'),
     TRUST_PROXY: bool.default(false),
+    /** Orígenes de navegador admitidos (coma). `*` es seguro: la API usa Bearer, no cookies. */
+    CORS_ALLOWED_ORIGINS: z
+      .string()
+      .default('*')
+      .transform((v) =>
+        v
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean),
+      ),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
     LOG_PRETTY: bool.default(false),
 
@@ -28,6 +38,24 @@ const schema = z
       .default(60 * 60 * 24 * 30),
     AUTH_CODE_TTL_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
     ALLOW_DYNAMIC_CLIENT_REGISTRATION: bool.default(true),
+    /** Anti fuerza bruta en el login: intentos en ráfaga por IP y por cuenta (recarga a la mitad por minuto). */
+    LOGIN_ATTEMPTS_BURST: z.coerce.number().int().min(1).max(10_000).default(20),
+
+    /** Secretos: llave maestra AES-256 (base64, 32 bytes) para cifrar credenciales en la base. */
+    SECRETS_MASTER_KEY: z.string().optional(),
+    SECRETS_MASTER_KEY_FILE: z.string().optional(),
+    /** Llaves anteriores (base64, separadas por coma): solo descifran, para rotar sin cortes. */
+    SECRETS_PREVIOUS_MASTER_KEYS: z.string().optional(),
+    /** Admitir credenciales en claro (heredadas). Por defecto: sí en desarrollo, no en producción. */
+    SECRETS_ALLOW_PLAINTEXT: bool.optional(),
+    SECRETS_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(3600).default(60),
+    /** HashiCorp Vault (KV v2) para referencias `vault:`. */
+    VAULT_ADDR: z.url().optional(),
+    VAULT_TOKEN: z.string().optional(),
+    VAULT_TOKEN_FILE: z.string().optional(),
+    VAULT_NAMESPACE: z.string().optional(),
+    /** Cada tenant solo puede leer `<raíz>/<tenantId>/…`. */
+    VAULT_TENANT_ROOT: z.string().default('secret/mcp-gateway'),
 
     /** Vigencia de una solicitud de aprobación humana (pendiente o aprobada sin usar). */
     APPROVAL_TTL_SECONDS: z.coerce
@@ -63,6 +91,9 @@ const schema = z
     if (env.RATE_LIMIT_DRIVER === 'redis' && !env.REDIS_URL) {
       ctx.addIssue({ code: 'custom', path: ['REDIS_URL'], message: 'Requerido con RATE_LIMIT_DRIVER=redis' });
     }
+    if (env.VAULT_ADDR && !env.VAULT_TOKEN && !env.VAULT_TOKEN_FILE) {
+      ctx.addIssue({ code: 'custom', path: ['VAULT_TOKEN'], message: 'Requerido con VAULT_ADDR' });
+    }
     if (env.AUDIT_ANCHOR_SINK === 'webhook' && !env.AUDIT_ANCHOR_WEBHOOK_URL) {
       ctx.addIssue({
         code: 'custom',
@@ -89,7 +120,14 @@ const schema = z
   });
 
 export type AppConfig = Readonly<
-  z.infer<typeof schema> & { issuer: string; resource: string; jwtPrivateKeyPem: string | undefined }
+  z.infer<typeof schema> & {
+    issuer: string;
+    resource: string;
+    jwtPrivateKeyPem: string | undefined;
+    secretsMasterKey: string | undefined;
+    vaultToken: string | undefined;
+    allowPlaintextSecrets: boolean;
+  }
 >;
 
 /** Configuración validada al arrancar (fail fast): un error de config nunca llega a runtime. */
@@ -104,5 +142,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const jwtPrivateKeyPem =
     cfg.JWT_PRIVATE_KEY?.replace(/\\n/g, '\n') ??
     (cfg.JWT_PRIVATE_KEY_FILE ? readFileSync(cfg.JWT_PRIVATE_KEY_FILE, 'utf8') : undefined);
-  return { ...cfg, issuer, resource: `${issuer}/mcp`, jwtPrivateKeyPem };
+  const fromFile = (path: string | undefined) => (path ? readFileSync(path, 'utf8').trim() : undefined);
+  return {
+    ...cfg,
+    issuer,
+    resource: `${issuer}/mcp`,
+    jwtPrivateKeyPem,
+    secretsMasterKey: cfg.SECRETS_MASTER_KEY ?? fromFile(cfg.SECRETS_MASTER_KEY_FILE),
+    vaultToken: cfg.VAULT_TOKEN ?? fromFile(cfg.VAULT_TOKEN_FILE),
+    allowPlaintextSecrets: cfg.SECRETS_ALLOW_PLAINTEXT ?? cfg.NODE_ENV !== 'production',
+  };
 }
