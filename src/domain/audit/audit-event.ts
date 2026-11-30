@@ -8,13 +8,15 @@ export type AuditAction =
   | 'oauth.token_revoked'
   | 'tool.list'
   | 'tool.call'
+  | 'tool.approval_requested'
+  | 'tool.approval_decided'
   | 'admin.role_upserted'
   | 'admin.user_access_updated'
   | 'admin.upstream_registered'
   | 'admin.catalog_synced'
   | 'admin.tool_updated';
 
-export type AuditOutcome = 'success' | 'denied' | 'error' | 'rate_limited';
+export type AuditOutcome = 'success' | 'denied' | 'error' | 'rate_limited' | 'pending';
 
 export interface AuditActor {
   readonly type: 'user' | 'service' | 'anonymous' | 'system';

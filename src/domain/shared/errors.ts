@@ -53,6 +53,22 @@ export class RateLimitExceededError extends DomainError {
   }
 }
 
+/**
+ * La herramienta exige aprobación humana y aún no la tiene. No es un fallo: el agente debe
+ * esperar a que un aprobador decida y reintentar con los mismos argumentos.
+ */
+export class ApprovalRequiredError extends DomainError {
+  readonly code = 'approval_required';
+
+  constructor(
+    message: string,
+    readonly approvalId: string,
+    readonly expiresAt: Date,
+  ) {
+    super(message);
+  }
+}
+
 /** Falla de un sistema del que dependemos (upstream MCP caído, timeout…). */
 export class UpstreamError extends DomainError {
   readonly code = 'upstream_error';

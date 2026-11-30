@@ -25,11 +25,27 @@ const upstreamBody = z.object({
   timeoutMs: z.number().int().optional(),
 });
 const toolPatch = z
-  .object({ enabled: z.boolean().optional(), riskLevel: riskSchema.optional() })
-  .refine((p) => p.enabled !== undefined || p.riskLevel !== undefined, 'Nada que actualizar.');
+  .object({
+    enabled: z.boolean().optional(),
+    riskLevel: riskSchema.optional(),
+    requiresApproval: z.boolean().optional(),
+  })
+  .refine(
+    (p) => p.enabled !== undefined || p.riskLevel !== undefined || p.requiresApproval !== undefined,
+    'Nada que actualizar.',
+  );
+const approvalFilter = z.object({
+  status: z.enum(['pending', 'approved', 'rejected', 'consumed', 'expired']).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+});
+const decisionBody = z.object({
+  decision: z.enum(['approve', 'reject']),
+  note: z.string().trim().min(1).max(500).optional(),
+});
+const checkpointBody = z.object({ jws: z.string().min(20).max(4096) });
 const auditFilter = z.object({
   action: z.string().optional(),
-  outcome: z.enum(['success', 'denied', 'error', 'rate_limited']).optional(),
+  outcome: z.enum(['success', 'denied', 'error', 'rate_limited', 'pending']).optional(),
   actor: z.string().optional(),
   resource: z.string().optional(),
   from: z.coerce.date().optional(),
@@ -40,7 +56,7 @@ const auditFilter = z.object({
 
 /** API REST de administración, siempre acotada al tenant del administrador autenticado. */
 export function adminRoutes(deps: HttpDependencies): Router {
-  const { manageAccess, manageCatalog, auditQueries } = deps.useCases;
+  const { manageAccess, manageCatalog, auditQueries, auditAnchoring, manageApprovals } = deps.useCases;
   const router = Router();
   router.use(bearerAuth(deps.useCases.resolvePrincipal, resourceMetadataUrl(deps.settings)));
   router.use(express.json({ limit: '256kb' }));
@@ -81,6 +97,49 @@ export function adminRoutes(deps: HttpDependencies): Router {
     '/audit/verify',
     handle(async (_req, res) => {
       res.json(await auditQueries.verifyIntegrity(principalOf(res)));
+    }),
+  );
+
+  router.post(
+    '/audit/checkpoints',
+    handle(async (_req, res) => {
+      res.status(201).json(await auditAnchoring.issue(principalOf(res)));
+    }),
+  );
+  router.post(
+    '/audit/checkpoints/verify',
+    handle(async (req, res) => {
+      const { jws } = checkpointBody.parse(req.body);
+      res.json(await auditAnchoring.verify(principalOf(res), jws));
+    }),
+  );
+
+  router.get(
+    '/approvals',
+    handle(async (req, res) => {
+      const { status, limit } = approvalFilter.parse(req.query);
+      res.json({
+        approvals: await manageApprovals.list(principalOf(res), { limit, ...(status ? { status } : {}) }),
+      });
+    }),
+  );
+  router.get(
+    '/approvals/:id',
+    handle(async (req, res) => {
+      res.json(await manageApprovals.get(principalOf(res), String(req.params['id'])));
+    }),
+  );
+  router.post(
+    '/approvals/:id/decision',
+    handle(async (req, res) => {
+      const { decision, note } = decisionBody.parse(req.body);
+      res.json(
+        await manageApprovals.decide(principalOf(res), {
+          approvalId: String(req.params['id']),
+          decision,
+          ...(note ? { note } : {}),
+        }),
+      );
     }),
   );
 
@@ -161,6 +220,7 @@ export function adminRoutes(deps: HttpDependencies): Router {
         await manageCatalog.updateTool(principalOf(res), String(req.params['name']), {
           ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
           ...(patch.riskLevel ? { riskLevel: patch.riskLevel } : {}),
+          ...(patch.requiresApproval !== undefined ? { requiresApproval: patch.requiresApproval } : {}),
         }),
       );
     }),

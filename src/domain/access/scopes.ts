@@ -7,6 +7,7 @@ export const Scopes = {
   toolsCall: 'tools:call',
   auditRead: 'audit:read',
   adminWrite: 'admin:write',
+  approvalsWrite: 'approvals:write',
 } as const;
 
 export type Scope = (typeof Scopes)[keyof typeof Scopes];

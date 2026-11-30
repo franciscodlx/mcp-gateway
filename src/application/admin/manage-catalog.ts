@@ -86,7 +86,7 @@ export class ManageCatalog {
   async updateTool(
     admin: Principal,
     name: string,
-    patch: { enabled?: boolean; riskLevel?: RiskLevel },
+    patch: { enabled?: boolean; riskLevel?: RiskLevel; requiresApproval?: boolean },
   ): Promise<ToolDefinition> {
     requireAdmin(admin, Scopes.adminWrite);
     if (patch.riskLevel !== undefined && !RISK_LEVELS.includes(patch.riskLevel)) {
@@ -103,7 +103,10 @@ export class ManageCatalog {
       outcome: 'success',
       actor: actorOf(admin),
       resource: name,
-      metadata: { before: { enabled: tool.enabled, riskLevel: tool.riskLevel }, after: patch },
+      metadata: {
+        before: { enabled: tool.enabled, riskLevel: tool.riskLevel, requiresApproval: tool.requiresApproval },
+        after: patch,
+      },
     });
     return updated;
   }

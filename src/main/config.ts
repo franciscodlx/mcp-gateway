@@ -29,6 +29,21 @@ const schema = z
     AUTH_CODE_TTL_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
     ALLOW_DYNAMIC_CLIENT_REGISTRATION: bool.default(true),
 
+    /** Vigencia de una solicitud de aprobación humana (pendiente o aprobada sin usar). */
+    APPROVAL_TTL_SECONDS: z.coerce
+      .number()
+      .int()
+      .min(60)
+      .max(60 * 60 * 24)
+      .default(900),
+
+    /** Anclaje externo de la auditoría: dónde publicar checkpoints firmados y cada cuánto. */
+    AUDIT_ANCHOR_SINK: z.enum(['none', 'file', 'webhook']).default('none'),
+    AUDIT_ANCHOR_FILE: z.string().default('./.data/audit-anchors.jsonl'),
+    AUDIT_ANCHOR_WEBHOOK_URL: z.url().optional(),
+    AUDIT_ANCHOR_WEBHOOK_TOKEN: z.string().optional(),
+    AUDIT_ANCHOR_INTERVAL_SECONDS: z.coerce.number().int().min(10).default(300),
+
     /** Siembra tenants/usuarios/upstreams de demostración al arrancar (idempotente). */
     SEED_DEMO: bool.default(false),
     DEMO_UPSTREAM_URL: z.url().default('http://localhost:7401'),
@@ -43,6 +58,13 @@ const schema = z
     }
     if (env.RATE_LIMIT_DRIVER === 'redis' && !env.REDIS_URL) {
       ctx.addIssue({ code: 'custom', path: ['REDIS_URL'], message: 'Requerido con RATE_LIMIT_DRIVER=redis' });
+    }
+    if (env.AUDIT_ANCHOR_SINK === 'webhook' && !env.AUDIT_ANCHOR_WEBHOOK_URL) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['AUDIT_ANCHOR_WEBHOOK_URL'],
+        message: 'Requerido con AUDIT_ANCHOR_SINK=webhook',
+      });
     }
     if (env.NODE_ENV === 'production') {
       if (!env.JWT_PRIVATE_KEY && !env.JWT_PRIVATE_KEY_FILE) {

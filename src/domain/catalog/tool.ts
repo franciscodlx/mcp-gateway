@@ -16,6 +16,8 @@ export interface ToolDefinition {
   readonly inputSchema: Readonly<Record<string, unknown>>;
   readonly riskLevel: RiskLevel;
   readonly enabled: boolean;
+  /** Cada invocación necesita la aprobación previa de otra persona (four-eyes). */
+  readonly requiresApproval: boolean;
 }
 
 export function qualifyToolName(namespace: string, remoteName: string): string {

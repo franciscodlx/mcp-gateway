@@ -18,6 +18,13 @@ export interface AuditQuery {
   readonly limit: number;
 }
 
+/** Último eslabón de la cadena de un tenant. */
+export interface ChainHead {
+  readonly tenantId: string;
+  readonly sequence: number;
+  readonly hash: string;
+}
+
 /**
  * Log de auditoría append-only con cadena de hashes por tenant. La implementación debe
  * serializar los `append` de un mismo tenant (secuencia y prevHash consistentes).
@@ -27,4 +34,7 @@ export interface AuditLog {
   query(query: AuditQuery): Promise<AuditEvent[]>;
   /** Tramo ascendente de la cadena para verificación. */
   readChain(tenantId: string, afterSequence: number, limit: number): Promise<AuditEvent[]>;
+  head(tenantId: string): Promise<ChainHead | null>;
+  /** Cabezas de todas las cadenas (para anclarlas periódicamente). */
+  listHeads(): Promise<ChainHead[]>;
 }

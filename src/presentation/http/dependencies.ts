@@ -1,3 +1,5 @@
+import { type ManageApprovals } from '../../application/approvals/manage-approvals.js';
+import { type AuditAnchoring } from '../../application/audit/audit-anchoring.js';
 import { type AuditQueries } from '../../application/audit/audit-queries.js';
 import { type ManageAccess } from '../../application/admin/manage-access.js';
 import { type ManageCatalog } from '../../application/admin/manage-catalog.js';
@@ -47,5 +49,7 @@ export interface HttpDependencies {
     readonly manageAccess: ManageAccess;
     readonly manageCatalog: ManageCatalog;
     readonly auditQueries: AuditQueries;
+    readonly auditAnchoring: AuditAnchoring;
+    readonly manageApprovals: ManageApprovals;
   };
 }

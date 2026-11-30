@@ -18,10 +18,6 @@ export const DEMO_UPSTREAM_KEY = 'demo-upstream-key';
  */
 export async function seedDemoData(container: Container, upstreamBaseUrl: string): Promise<void> {
   const { repos, passwords, secrets, logger } = container;
-  if (await repos.tenants.findBySlug('acme')) {
-    logger.info('Datos demo ya presentes; se omite el seed.');
-    return;
-  }
   const passwordHash = await passwords.hash(DEMO_PASSWORD);
   const now = new Date();
 
@@ -81,6 +77,12 @@ export async function seedDemoData(container: Container, upstreamBaseUrl: string
       grants: [{ pattern: 'finance.approve_payment', effect: 'allow' }],
     },
     {
+      tenantId: 'tnt_acme',
+      name: 'approver',
+      description: 'Decide solicitudes de aprobación humana (no concede herramientas por sí mismo).',
+      grants: [],
+    },
+    {
       tenantId: 'tnt_globex',
       name: 'admin',
       description: 'Administra el tenant.',
@@ -118,9 +120,10 @@ export async function seedDemoData(container: Container, upstreamBaseUrl: string
       // Excepción por usuario: Bob no puede ver fichas completas de empleados.
       grants: [{ pattern: 'hr.get_employee', effect: 'deny' }],
     }),
-    user('tnt_acme', 'usr_carol', 'carol@acme.test', 'Carol (aprobadora)', {
+    user('tnt_acme', 'usr_carol', 'carol@acme.test', 'Carol (pagos)', {
       roles: ['finance-analyst', 'finance-approver'],
     }),
+    user('tnt_acme', 'usr_olga', 'olga@acme.test', 'Olga (aprobadora)', { roles: ['approver'] }),
     user('tnt_acme', 'usr_dave', 'dave@acme.test', 'Dave (deshabilitado)', {
       roles: ['hr-analyst'],
       status: 'disabled',
@@ -148,29 +151,50 @@ export async function seedDemoData(container: Container, upstreamBaseUrl: string
     upstream('tnt_globex', 'hr'),
   ];
 
-  for (const t of tenants) await repos.tenants.save(t);
-  for (const r of roles) await repos.roles.save(r);
-  for (const u of users) await repos.users.save(u);
-  for (const u of upstreams) await repos.upstreams.save(u);
-  await repos.clients.save({
-    clientId: DEMO_SERVICE_CLIENT.clientId,
-    clientName: 'Bot de reportes (servicio)',
-    redirectUris: [],
-    grantTypes: ['client_credentials'],
-    tokenEndpointAuthMethod: 'client_secret_basic',
-    clientSecretHash: secrets.hash(DEMO_SERVICE_CLIENT.clientSecret),
-    allowedScopes: [Scopes.toolsRead, Scopes.toolsCall],
-    tenantId: 'tnt_acme',
-    serviceRoles: ['finance-analyst'],
-    createdAt: now,
+  // Aditivo: crea solo lo que falta y nunca pisa cambios hechos después (p. ej. desde la API admin).
+  // Así, al evolucionar la demo, una base ya sembrada recibe los datos nuevos sin perder los suyos.
+  let created = 0;
+  const ensure = async <T>(existing: Promise<T | null>, save: () => Promise<void>) => {
+    if (await existing) return;
+    await save();
+    created += 1;
+  };
+  for (const t of tenants) await ensure(repos.tenants.findById(t.id), () => repos.tenants.save(t));
+  for (const r of roles) {
+    await ensure(
+      repos.roles.findByNames(r.tenantId, [r.name]).then((found) => found[0] ?? null),
+      () => repos.roles.save(r),
+    );
+  }
+  for (const u of users) await ensure(repos.users.findById(u.tenantId, u.id), () => repos.users.save(u));
+  for (const u of upstreams) {
+    await ensure(repos.upstreams.findById(u.tenantId, u.id), () => repos.upstreams.save(u));
+  }
+  await ensure(repos.clients.findById(DEMO_SERVICE_CLIENT.clientId), () =>
+    repos.clients.save({
+      clientId: DEMO_SERVICE_CLIENT.clientId,
+      clientName: 'Bot de reportes (servicio)',
+      redirectUris: [],
+      grantTypes: ['client_credentials'],
+      tokenEndpointAuthMethod: 'client_secret_basic',
+      clientSecretHash: secrets.hash(DEMO_SERVICE_CLIENT.clientSecret),
+      allowedScopes: [Scopes.toolsRead, Scopes.toolsCall],
+      tenantId: 'tnt_acme',
+      serviceRoles: ['finance-analyst'],
+      createdAt: now,
+    }),
+  );
+  logger.info(created > 0 ? 'Datos demo sembrados' : 'Datos demo ya presentes', {
+    created,
+    scopes: ALL_SCOPES,
   });
-  logger.info('Datos demo creados', { tenants: tenants.length, users: users.length, scopes: ALL_SCOPES });
 }
 
 /**
- * Descubre las herramientas de todos los upstreams demo. Las de riesgo alto entran deshabilitadas;
- * aquí se simula la revisión del admin habilitando `finance.approve_payment` (y se deja
- * `hr.update_salary` deshabilitada a propósito).
+ * Descubre las herramientas de todos los upstreams demo. Las de riesgo alto entran deshabilitadas
+ * y con aprobación humana obligatoria; aquí se simula la revisión del admin habilitando
+ * `finance.approve_payment` (que sigue exigiendo aprobación) y dejando `hr.update_salary`
+ * deshabilitada a propósito.
  */
 export async function syncDemoCatalogs(container: Container): Promise<void> {
   const { repos, sync, logger } = container;

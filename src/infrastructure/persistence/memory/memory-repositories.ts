@@ -1,4 +1,5 @@
 import {
+  type ApprovalRepository,
   type AuthorizationCodeRepository,
   type ConsumeCodeResult,
   type OAuthClientRepository,
@@ -10,6 +11,11 @@ import {
   type UserRepository,
 } from '../../../application/ports/repositories.js';
 import { type Role, type ToolGrant } from '../../../domain/access/role.js';
+import {
+  effectiveStatus,
+  type ApprovalRequest,
+  type ApprovalStatus,
+} from '../../../domain/approval/approval-request.js';
 import { type ToolDefinition } from '../../../domain/catalog/tool.js';
 import { type Upstream } from '../../../domain/catalog/upstream.js';
 import { normalizeEmail, type User } from '../../../domain/identity/user.js';
@@ -184,5 +190,52 @@ export class MemoryToolCatalogRepository implements ToolCatalogRepository {
   save(tool: ToolDefinition): Promise<void> {
     this.items.set(key(tool.tenantId, tool.name), tool);
     return Promise.resolve();
+  }
+}
+
+export class MemoryApprovalRepository implements ApprovalRepository {
+  private readonly items = new Map<string, ApprovalRequest>();
+
+  save(request: ApprovalRequest): Promise<void> {
+    this.items.set(key(request.tenantId, request.id), request);
+    return Promise.resolve();
+  }
+  findById(tenantId: string, id: string): Promise<ApprovalRequest | null> {
+    return Promise.resolve(this.items.get(key(tenantId, id)) ?? null);
+  }
+  findOpen(
+    tenantId: string,
+    requesterSubject: string,
+    toolName: string,
+    argumentsHash: string,
+    now: Date,
+  ): Promise<ApprovalRequest | null> {
+    const open = this.newestFirst(tenantId).find(
+      (r) =>
+        r.requester.subject === requesterSubject &&
+        r.toolName === toolName &&
+        r.argumentsHash === argumentsHash &&
+        (effectiveStatus(r, now) === 'pending' || effectiveStatus(r, now) === 'approved'),
+    );
+    return Promise.resolve(open ?? null);
+  }
+  list(tenantId: string, filter: { status?: ApprovalStatus; limit: number }): Promise<ApprovalRequest[]> {
+    return Promise.resolve(
+      this.newestFirst(tenantId)
+        .filter((r) => !filter.status || r.status === filter.status)
+        .slice(0, filter.limit),
+    );
+  }
+  transition(next: ApprovalRequest, expected: ApprovalStatus): Promise<boolean> {
+    const current = this.items.get(key(next.tenantId, next.id));
+    if (current?.status !== expected) return Promise.resolve(false);
+    this.items.set(key(next.tenantId, next.id), next);
+    return Promise.resolve(true);
+  }
+
+  private newestFirst(tenantId: string): ApprovalRequest[] {
+    return [...this.items.values()]
+      .filter((r) => r.tenantId === tenantId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }
 }

@@ -15,8 +15,9 @@ export interface SyncResult {
 
 /**
  * Descubre las herramientas de un upstream (`tools/list`) y actualiza el catálogo del tenant.
- * Las herramientas nuevas entran *deshabilitadas* si son de riesgo alto: un admin debe
- * revisarlas antes de exponerlas (secure by default). Se respetan decisiones previas del admin.
+ * Las herramientas nuevas de riesgo alto entran *deshabilitadas* y con aprobación humana
+ * obligatoria: un admin debe revisarlas antes de exponerlas (secure by default).
+ * Se respetan las decisiones previas del admin.
  */
 export class SyncUpstreamCatalog {
   constructor(
@@ -52,6 +53,7 @@ export class SyncUpstreamCatalog {
         inputSchema: rt.inputSchema,
         riskLevel,
         enabled: previous?.enabled ?? riskLevel !== 'high',
+        requiresApproval: previous?.requiresApproval ?? riskLevel === 'high',
       };
     });
     await this.deps.catalog.replaceForUpstream(tenantId, upstreamId, tools);

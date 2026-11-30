@@ -1,4 +1,5 @@
 import {
+  type ApprovalRepository,
   type AuthorizationCodeRepository,
   type ConsumeCodeResult,
   type OAuthClientRepository,
@@ -10,6 +11,11 @@ import {
   type UserRepository,
 } from '../../../application/ports/repositories.js';
 import { type Role, type ToolGrant } from '../../../domain/access/role.js';
+import {
+  type ApprovalRequest,
+  type ApprovalRequester,
+  type ApprovalStatus,
+} from '../../../domain/approval/approval-request.js';
 import { type Scope } from '../../../domain/access/scopes.js';
 import { type RiskLevel, type ToolDefinition } from '../../../domain/catalog/tool.js';
 import { type Upstream } from '../../../domain/catalog/upstream.js';
@@ -381,13 +387,15 @@ const toTool = (r: Row): ToolDefinition => ({
   inputSchema: r['input_schema'] as Record<string, unknown>,
   riskLevel: r['risk_level'] as RiskLevel,
   enabled: r['enabled'] as boolean,
+  requiresApproval: r['requires_approval'] as boolean,
 });
 
-const UPSERT_TOOL = `INSERT INTO tools (tenant_id, name, upstream_id, remote_name, title, description, input_schema, risk_level, enabled)
-  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+const UPSERT_TOOL = `INSERT INTO tools (tenant_id, name, upstream_id, remote_name, title, description, input_schema,
+    risk_level, enabled, requires_approval)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
   ON CONFLICT (tenant_id, name) DO UPDATE SET upstream_id = EXCLUDED.upstream_id, remote_name = EXCLUDED.remote_name,
     title = EXCLUDED.title, description = EXCLUDED.description, input_schema = EXCLUDED.input_schema,
-    risk_level = EXCLUDED.risk_level, enabled = EXCLUDED.enabled`;
+    risk_level = EXCLUDED.risk_level, enabled = EXCLUDED.enabled, requires_approval = EXCLUDED.requires_approval`;
 
 const toolParams = (t: ToolDefinition) => [
   t.tenantId,
@@ -399,6 +407,7 @@ const toolParams = (t: ToolDefinition) => [
   JSON.stringify(t.inputSchema),
   t.riskLevel,
   t.enabled,
+  t.requiresApproval,
 ];
 
 export class PgToolCatalogRepository implements ToolCatalogRepository {
@@ -427,5 +436,93 @@ export class PgToolCatalogRepository implements ToolCatalogRepository {
   }
   async save(tool: ToolDefinition) {
     await this.pool.query(UPSERT_TOOL, toolParams(tool));
+  }
+}
+
+/* --- Approval requests ------------------------------------------------------- */
+const toApproval = (r: Row): ApprovalRequest => ({
+  id: str(r['id']),
+  tenantId: str(r['tenant_id']),
+  toolName: str(r['tool_name']),
+  argumentsHash: str(r['arguments_hash']),
+  argumentsPreview: r['arguments_preview'] as Record<string, unknown>,
+  requester: r['requester'] as ApprovalRequester,
+  status: r['status'] as ApprovalStatus,
+  createdAt: r['created_at'] as Date,
+  expiresAt: r['expires_at'] as Date,
+  ...withOpt('decidedAt', optDate(r['decided_at'])),
+  ...withOpt('decidedBy', optStr(r['decided_by'])),
+  ...withOpt('decisionNote', optStr(r['decision_note'])),
+  ...withOpt('consumedAt', optDate(r['consumed_at'])),
+});
+
+export class PgApprovalRepository implements ApprovalRepository {
+  constructor(private readonly pool: Pool) {}
+  async save(a: ApprovalRequest) {
+    await this.pool.query(
+      `INSERT INTO approval_requests (tenant_id, id, tool_name, arguments_hash, arguments_preview, requester,
+         status, created_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [
+        a.tenantId,
+        a.id,
+        a.toolName,
+        a.argumentsHash,
+        JSON.stringify(a.argumentsPreview),
+        JSON.stringify(a.requester),
+        a.status,
+        a.createdAt,
+        a.expiresAt,
+      ],
+    );
+  }
+  async findById(tenantId: string, id: string) {
+    const row = await one(this.pool, 'SELECT * FROM approval_requests WHERE tenant_id = $1 AND id = $2', [
+      tenantId,
+      id,
+    ]);
+    return row && toApproval(row);
+  }
+  async findOpen(
+    tenantId: string,
+    requesterSubject: string,
+    toolName: string,
+    argumentsHash: string,
+    now: Date,
+  ) {
+    const row = await one(
+      this.pool,
+      `SELECT * FROM approval_requests
+        WHERE tenant_id = $1 AND requester->>'subject' = $2 AND tool_name = $3 AND arguments_hash = $4
+          AND status IN ('pending', 'approved') AND expires_at > $5
+        ORDER BY created_at DESC LIMIT 1`,
+      [tenantId, requesterSubject, toolName, argumentsHash, now],
+    );
+    return row && toApproval(row);
+  }
+  async list(tenantId: string, filter: { status?: ApprovalStatus; limit: number }) {
+    const { rows } = await this.pool.query<Row>(
+      `SELECT * FROM approval_requests WHERE tenant_id = $1 AND ($2::text IS NULL OR status = $2)
+        ORDER BY created_at DESC LIMIT $3`,
+      [tenantId, filter.status ?? null, filter.limit],
+    );
+    return rows.map(toApproval);
+  }
+  async transition(next: ApprovalRequest, expected: ApprovalStatus) {
+    const result = await this.pool.query(
+      `UPDATE approval_requests SET status = $3, decided_at = $4, decided_by = $5, decision_note = $6,
+         consumed_at = $7
+        WHERE tenant_id = $1 AND id = $2 AND status = $8`,
+      [
+        next.tenantId,
+        next.id,
+        next.status,
+        next.decidedAt ?? null,
+        next.decidedBy ?? null,
+        next.decisionNote ?? null,
+        next.consumedAt ?? null,
+        expected,
+      ],
+    );
+    return (result.rowCount ?? 0) > 0;
   }
 }

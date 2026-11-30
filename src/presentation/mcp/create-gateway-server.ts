@@ -14,7 +14,7 @@ import { type InvokeTool } from '../../application/tools/invoke-tool.js';
 import { type ListAuthorizedTools } from '../../application/tools/list-authorized-tools.js';
 import { type Principal } from '../../domain/access/principal.js';
 import { type ToolDefinition } from '../../domain/catalog/tool.js';
-import { DomainError, RateLimitExceededError } from '../../domain/shared/errors.js';
+import { ApprovalRequiredError, DomainError, RateLimitExceededError } from '../../domain/shared/errors.js';
 
 export interface GatewayMcpDeps {
   readonly listTools: ListAuthorizedTools;
@@ -25,7 +25,9 @@ export interface GatewayMcpDeps {
 
 const INSTRUCTIONS =
   'Gateway corporativo de herramientas internas. Solo verás las herramientas que tu usuario tiene permitidas. ' +
-  'Cada llamada se audita y está sujeta a límites de uso; si recibes "rate_limited", espera antes de reintentar.';
+  'Cada llamada se audita y está sujeta a límites de uso; si recibes "rate_limited", espera antes de reintentar. ' +
+  'Algunas herramientas requieren aprobación humana: si recibes "approval_required", informa al usuario del id ' +
+  'de la solicitud y reintenta con los mismos argumentos cuando te confirme que fue aprobada.';
 
 /**
  * Servidor MCP efímero por petición, ya ligado al Principal autenticado (modo stateless).
@@ -73,7 +75,10 @@ function toMcpTool(tool: ToolDefinition): Tool {
       destructiveHint: tool.riskLevel === 'high',
       readOnlyHint: tool.riskLevel === 'low',
     },
-    _meta: { 'io.mcp-gateway/risk': tool.riskLevel },
+    _meta: {
+      'io.mcp-gateway/risk': tool.riskLevel,
+      'io.mcp-gateway/requires-approval': tool.requiresApproval,
+    },
   };
 }
 
@@ -84,10 +89,20 @@ function toMcpTool(tool: ToolDefinition): Tool {
 function toToolError(error: unknown, ctx: RequestContext, logger: Logger): CallToolResult {
   if (error instanceof DomainError) {
     const retry = error instanceof RateLimitExceededError ? { retryAfterMs: error.retryAfterMs } : {};
+    const approval =
+      error instanceof ApprovalRequiredError
+        ? { approvalId: error.approvalId, expiresAt: error.expiresAt.toISOString() }
+        : {};
     return {
       isError: true,
       content: [{ type: 'text', text: `[${error.code}] ${error.message}` }],
-      structuredContent: { error: error.code, message: error.message, requestId: ctx.requestId, ...retry },
+      structuredContent: {
+        error: error.code,
+        message: error.message,
+        requestId: ctx.requestId,
+        ...retry,
+        ...approval,
+      },
     };
   }
   logger.error('Error inesperado en tools/call', {

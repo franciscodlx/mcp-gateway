@@ -56,12 +56,47 @@ async function main(): Promise<void> {
   await call(bob.mcp, 'finance.approve_payment', { invoiceId: 'INV-2026-001' });
   info('↑ riesgo alto: el comodín finance.* no la concede');
 
-  title('3. Carol (acme, aprobadora) — herramienta de riesgo alto + límite por herramienta');
+  title('3. Carol (pagos) + Olga (aprobadora) — riesgo alto con aprobación humana (four-eyes)');
   const carol = await asUser('acme', 'carol@acme.test');
   await call(carol.mcp, 'finance.list_overdue_invoices');
-  await call(carol.mcp, 'finance.approve_payment', { invoiceId: 'INV-2026-001', comment: 'OK demo' });
-  for (let i = 0; i < 3; i++) await call(carol.mcp, 'finance.approve_payment', { invoiceId: 'INV-2026-002' });
-  info('↑ cuota de finance.approve_payment: 3/min por usuario');
+  const payment = { invoiceId: 'INV-2026-001', comment: 'OK demo' };
+  const requested = await call(carol.mcp, 'finance.approve_payment', payment);
+  const { approvalId } = requested.structuredContent as { approvalId: string };
+  info('↑ no se ejecuta: queda una solicitud ligada a estos argumentos exactos');
+
+  const olga = await loginAsUser(MCP, {
+    tenant: 'acme',
+    email: 'olga@acme.test',
+    password: PASSWORD,
+    scope: 'approvals:write',
+  });
+  const olgaHeaders = {
+    authorization: `Bearer ${olga.tokens.access_token}`,
+    'content-type': 'application/json',
+  };
+  const inbox = (await (
+    await fetch(`${GATEWAY}/admin/v1/approvals?status=pending`, { headers: olgaHeaders })
+  ).json()) as { approvals: { id: string; toolName: string; requester: { displayName: string } }[] };
+  for (const a of inbox.approvals)
+    info(`Bandeja de Olga: ${a.id} ${a.toolName} (de ${a.requester.displayName})`);
+  const decision = await fetch(`${GATEWAY}/admin/v1/approvals/${approvalId}/decision`, {
+    method: 'POST',
+    headers: olgaHeaders,
+    body: JSON.stringify({ decision: 'approve', note: 'Factura verificada' }),
+  });
+  (decision.ok ? ok : no)(`Olga aprueba ${approvalId} → HTTP ${decision.status}`);
+  await call(carol.mcp, 'finance.approve_payment', payment);
+  info('↑ Carol reintenta con los mismos argumentos: se ejecuta y la aprobación se consume');
+  await call(carol.mcp, 'finance.approve_payment', payment);
+  info('↑ un segundo intento necesita otra aprobación (uso único)');
+
+  info('Cuota por herramienta: hr.* admite 20 llamadas/min por usuario…');
+  let rejected: Awaited<ReturnType<typeof bob.mcp.callTool>> | undefined;
+  for (let i = 0; i < 21 && !rejected; i++) {
+    const result = await bob.mcp.callTool({ name: 'hr.search_employees', arguments: { query: 'a' } });
+    if (result.isError) rejected = result;
+  }
+  if (rejected) no(`hr.search_employees → ${textOf(rejected)}`);
 
   title('4. Frank (globex) — aislamiento multi-tenant');
   const frank = await asUser('globex', 'frank@globex.test');
@@ -108,7 +143,7 @@ async function main(): Promise<void> {
     if (error instanceof HttpError) no(`Toda la familia quedó revocada → ${JSON.stringify(error.body)}`);
   }
 
-  title('7. Alice (admin) — auditoría con cadena de hashes');
+  title('7. Alice (admin) — auditoría con cadena de hashes y anclaje externo');
   const alice = await loginAsUser(MCP, {
     tenant: 'acme',
     email: 'alice@acme.test',
@@ -130,6 +165,21 @@ async function main(): Promise<void> {
   };
   (verify.valid ? ok : no)(
     `Integridad de la cadena: ${verify.valid ? 'válida' : 'ROTA'} (${verify.checked} eventos)`,
+  );
+  const issued = (await (
+    await fetch(`${GATEWAY}/admin/v1/audit/checkpoints`, { method: 'POST', headers })
+  ).json()) as { checkpoint: { sequence: number; hash: string }; jws: string };
+  ok(`Checkpoint firmado: evento #${issued.checkpoint.sequence} = ${issued.checkpoint.hash.slice(0, 16)}…`);
+  info('Guárdalo fuera de la base (SIEM, bucket WORM); cualquiera lo verifica con el JWKS público.');
+  const anchored = (await (
+    await fetch(`${GATEWAY}/admin/v1/audit/checkpoints/verify`, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ jws: issued.jws }),
+    })
+  ).json()) as { valid: boolean; problem?: string };
+  (anchored.valid ? ok : no)(
+    `El checkpoint coincide con la base: ${anchored.valid ? 'sí' : anchored.problem}`,
   );
 
   await Promise.all([bob.mcp.close(), carol.mcp.close(), frank.mcp.close(), svcMcp.close()]);

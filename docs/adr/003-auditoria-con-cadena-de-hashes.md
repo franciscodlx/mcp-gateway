@@ -15,5 +15,5 @@ invocación exitosa, el error se propaga y queda en logs: se prefiere una respue
 
 - Detecta alteración, borrado (huecos) y reordenamiento, incluso por alguien con acceso a la BD.
 - Cadenas independientes por tenant: sin contención entre tenants.
-  − No impide que un superusuario de BD reescriba toda la cadena desde un punto; para eso, anclar periódicamente
-  el último hash en un sistema externo (WORM/SIEM) — ver puntos de extensión.
+- No impide por sí sola que un superusuario de BD reescriba toda la cadena desde un punto; eso lo cubre el
+  anclaje externo de [ADR-006](006-anclaje-externo-de-auditoria.md).

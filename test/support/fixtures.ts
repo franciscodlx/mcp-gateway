@@ -50,6 +50,7 @@ export function aTool(overrides: Partial<ToolDefinition> = {}): ToolDefinition {
     inputSchema: { type: 'object' },
     riskLevel: 'low',
     enabled: true,
+    requiresApproval: false,
     ...overrides,
   };
 }

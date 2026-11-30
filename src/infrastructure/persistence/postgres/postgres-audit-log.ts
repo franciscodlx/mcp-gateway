@@ -1,4 +1,4 @@
-import { type AuditLog, type AuditQuery } from '../../../application/ports/audit-log.js';
+import { type AuditLog, type AuditQuery, type ChainHead } from '../../../application/ports/audit-log.js';
 import { type Clock, type IdGenerator } from '../../../application/ports/system.js';
 import {
   type AuditAction,
@@ -128,4 +128,31 @@ export class PostgresAuditLog implements AuditLog {
     );
     return rows.map(toEvent);
   }
+
+  async head(tenantId: string): Promise<ChainHead | null> {
+    const { rows } = await this.pool.query<HeadRow>(
+      'SELECT tenant_id, last_sequence, last_hash FROM audit_heads WHERE tenant_id = $1 AND last_sequence > 0',
+      [tenantId],
+    );
+    return rows[0] ? toHead(rows[0]) : null;
+  }
+
+  async listHeads(): Promise<ChainHead[]> {
+    const { rows } = await this.pool.query<HeadRow>(
+      'SELECT tenant_id, last_sequence, last_hash FROM audit_heads WHERE last_sequence > 0',
+    );
+    return rows.map(toHead);
+  }
 }
+
+interface HeadRow {
+  tenant_id: string;
+  last_sequence: string;
+  last_hash: string;
+}
+
+const toHead = (r: HeadRow): ChainHead => ({
+  tenantId: r.tenant_id,
+  sequence: Number(r.last_sequence),
+  hash: r.last_hash,
+});

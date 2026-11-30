@@ -1,4 +1,5 @@
 import { type Role, type ToolGrant } from '../../domain/access/role.js';
+import { type ApprovalRequest, type ApprovalStatus } from '../../domain/approval/approval-request.js';
 import { type ToolDefinition } from '../../domain/catalog/tool.js';
 import { type Upstream } from '../../domain/catalog/upstream.js';
 import { type User } from '../../domain/identity/user.js';
@@ -73,4 +74,24 @@ export interface ToolCatalogRepository {
   /** Reemplaza atómicamente el catálogo de un upstream (tras sincronizar). */
   replaceForUpstream(tenantId: string, upstreamId: string, tools: readonly ToolDefinition[]): Promise<void>;
   save(tool: ToolDefinition): Promise<void>;
+}
+
+export interface ApprovalRepository {
+  save(request: ApprovalRequest): Promise<void>;
+  findById(tenantId: string, id: string): Promise<ApprovalRequest | null>;
+  /** Solicitud abierta (pending/approved y sin vencer) del mismo solicitante para la misma llamada. */
+  findOpen(
+    tenantId: string,
+    requesterSubject: string,
+    toolName: string,
+    argumentsHash: string,
+    now: Date,
+  ): Promise<ApprovalRequest | null>;
+  /** Más recientes primero. El filtro es sobre el estado almacenado (sin considerar vencimiento). */
+  list(tenantId: string, filter: { status?: ApprovalStatus; limit: number }): Promise<ApprovalRequest[]>;
+  /**
+   * Compare-and-set: persiste `next` solo si el estado almacenado sigue siendo `expected`.
+   * Garantiza que una aprobación se decida y se consuma exactamente una vez.
+   */
+  transition(next: ApprovalRequest, expected: ApprovalStatus): Promise<boolean>;
 }

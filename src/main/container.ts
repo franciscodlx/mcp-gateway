@@ -1,4 +1,6 @@
 import { Redis } from 'ioredis';
+import { ManageApprovals } from '../application/approvals/manage-approvals.js';
+import { AuditAnchoring } from '../application/audit/audit-anchoring.js';
 import { AuditQueries } from '../application/audit/audit-queries.js';
 import { ManageAccess } from '../application/admin/manage-access.js';
 import { ManageCatalog } from '../application/admin/manage-catalog.js';
@@ -19,7 +21,9 @@ import {
 import { TokenIssuer } from '../application/oauth/token-issuer.js';
 import { type AuditLog } from '../application/ports/audit-log.js';
 import { type RateLimiter } from '../application/ports/rate-limiter.js';
+import { type AnchorSink } from '../application/ports/checkpoints.js';
 import {
+  type ApprovalRepository,
   type AuthorizationCodeRepository,
   type OAuthClientRepository,
   type RefreshTokenRepository,
@@ -32,9 +36,12 @@ import {
 import { type HealthCheck, type Logger } from '../application/ports/system.js';
 import { InvokeTool } from '../application/tools/invoke-tool.js';
 import { ListAuthorizedTools } from '../application/tools/list-authorized-tools.js';
+import { FileAnchorSink, WebhookAnchorSink } from '../infrastructure/anchoring/anchor-sinks.js';
 import { JoseAccessTokenService } from '../infrastructure/crypto/jose-access-token-service.js';
+import { JoseCheckpointSigner } from '../infrastructure/crypto/jose-checkpoint-signer.js';
 import { NodeSecretGenerator } from '../infrastructure/crypto/node-secret-generator.js';
 import { ScryptPasswordHasher } from '../infrastructure/crypto/scrypt-password-hasher.js';
+import { loadSigningKeys } from '../infrastructure/crypto/signing-keys.js';
 import { createPino, PinoLogger } from '../infrastructure/logging/pino-logger.js';
 import { McpUpstreamInvoker } from '../infrastructure/mcp/mcp-upstream-invoker.js';
 import { MemoryAuditLog } from '../infrastructure/persistence/memory/memory-audit-log.js';
@@ -49,7 +56,7 @@ import { SystemClock, UuidGenerator } from '../infrastructure/system/system.js';
 import { type HttpDependencies } from '../presentation/http/dependencies.js';
 import { type AppConfig } from './config.js';
 
-export const SERVER_INFO = { name: 'mcp-gateway', version: '0.1.0' } as const;
+export const SERVER_INFO = { name: 'mcp-gateway', version: '0.2.0' } as const;
 
 export interface Repositories {
   tenants: TenantRepository;
@@ -60,6 +67,7 @@ export interface Repositories {
   refreshTokens: RefreshTokenRepository;
   upstreams: UpstreamRepository;
   catalog: ToolCatalogRepository;
+  approvals: ApprovalRepository;
   audit: AuditLog;
 }
 
@@ -71,6 +79,7 @@ export interface Container {
   readonly passwords: ScryptPasswordHasher;
   readonly secrets: NodeSecretGenerator;
   readonly sync: SyncUpstreamCatalog;
+  readonly anchoring: AuditAnchoring;
   close(): Promise<void>;
 }
 
@@ -106,6 +115,7 @@ export async function buildContainer(
       refreshTokens: new pgr.PgRefreshTokenRepository(pool),
       upstreams: new pgr.PgUpstreamRepository(pool),
       catalog: new pgr.PgToolCatalogRepository(pool),
+      approvals: new pgr.PgApprovalRepository(pool),
       audit: new PostgresAuditLog(pool, clock, ids),
     };
   } else {
@@ -118,6 +128,7 @@ export async function buildContainer(
       refreshTokens: new mem.MemoryRefreshTokenRepository(),
       upstreams: new mem.MemoryUpstreamRepository(),
       catalog: new mem.MemoryToolCatalogRepository(),
+      approvals: new mem.MemoryApprovalRepository(),
       audit: new MemoryAuditLog(clock, ids),
     };
   }
@@ -139,7 +150,8 @@ export async function buildContainer(
   }
 
   // --- Seguridad y upstreams ------------------------------------------------------
-  const tokens = await JoseAccessTokenService.create(config.issuer, config.jwtPrivateKeyPem);
+  const signingKeys = await loadSigningKeys(config.jwtPrivateKeyPem);
+  const tokens = new JoseAccessTokenService(config.issuer, signingKeys);
   if (!config.jwtPrivateKeyPem) {
     logger.warn('Usando clave de firma efímera: los tokens se invalidan al reiniciar (solo desarrollo).');
   }
@@ -164,6 +176,14 @@ export async function buildContainer(
   const issuer = new TokenIssuer({ tokens, refreshTokens: repos.refreshTokens, secrets, clock, settings });
   const grantDeps = { ...repos, principals, issuer, secrets, ids, clock, audit, settings };
   const sync = new SyncUpstreamCatalog({ ...repos, invoker, audit });
+  const anchorSink = buildAnchorSink(config);
+  const anchoring = new AuditAnchoring({
+    audit,
+    signer: new JoseCheckpointSigner(config.issuer, signingKeys),
+    clock,
+    logger,
+    ...(anchorSink ? { sink: anchorSink } : {}),
+  });
 
   const http: HttpDependencies = {
     settings,
@@ -193,10 +213,21 @@ export async function buildContainer(
       clientCredentials: new ClientCredentialsGrant(grantDeps),
       revokeToken: new RevokeToken({ refreshTokens: repos.refreshTokens, secrets, clock, audit }),
       listTools: new ListAuthorizedTools({ ...repos, audit }),
-      invokeTool: new InvokeTool({ ...repos, rateLimiter, invoker, audit, clock, logger }),
+      invokeTool: new InvokeTool({
+        ...repos,
+        rateLimiter,
+        invoker,
+        audit,
+        clock,
+        ids,
+        logger,
+        approvalTtlSeconds: config.APPROVAL_TTL_SECONDS,
+      }),
+      manageApprovals: new ManageApprovals({ approvals: repos.approvals, audit, clock }),
       manageAccess: new ManageAccess({ ...repos, audit }),
       manageCatalog: new ManageCatalog({ ...repos, sync, ids, audit }),
       auditQueries: new AuditQueries({ audit }),
+      auditAnchoring: anchoring,
     },
   };
 
@@ -208,10 +239,24 @@ export async function buildContainer(
     passwords,
     secrets,
     sync,
+    anchoring,
     async close() {
       for (const close of closers.reverse()) await close().catch(() => undefined);
     },
   };
+}
+
+function buildAnchorSink(config: AppConfig): AnchorSink | undefined {
+  switch (config.AUDIT_ANCHOR_SINK) {
+    case 'file':
+      return new FileAnchorSink(config.AUDIT_ANCHOR_FILE);
+    case 'webhook':
+      return new WebhookAnchorSink(required(config.AUDIT_ANCHOR_WEBHOOK_URL, 'AUDIT_ANCHOR_WEBHOOK_URL'), {
+        ...(config.AUDIT_ANCHOR_WEBHOOK_TOKEN ? { token: config.AUDIT_ANCHOR_WEBHOOK_TOKEN } : {}),
+      });
+    case 'none':
+      return undefined;
+  }
 }
 
 function required(value: string | undefined, name: string): string {
@@ -220,5 +265,5 @@ function required(value: string | undefined, name: string): string {
 }
 
 const DEMO_HINT = `<strong>Entorno demo</strong> · contraseña <code>Passw0rd!</code><br>
-<code>acme</code>: alice@acme.test (admin), bob@acme.test (analista), carol@acme.test (aprobadora)<br>
+<code>acme</code>: alice@acme.test (admin), bob@acme.test (analista), carol@acme.test (pagos), olga@acme.test (aprobadora)<br>
 <code>globex</code>: eve@globex.test (admin), frank@globex.test (lector)`;

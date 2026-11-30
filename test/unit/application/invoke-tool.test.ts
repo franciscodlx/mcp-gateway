@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ToolInvoker } from '../../../src/application/ports/tool-invoker.js';
 import { InvokeTool } from '../../../src/application/tools/invoke-tool.js';
 import {
+  ApprovalRequiredError,
   AuthorizationError,
   RateLimitExceededError,
   UpstreamError,
@@ -26,6 +27,7 @@ describe('InvokeTool', () => {
   let tenants: mem.MemoryTenantRepository;
   let catalog: mem.MemoryToolCatalogRepository;
   let upstreams: mem.MemoryUpstreamRepository;
+  let approvals: mem.MemoryApprovalRepository;
   let invoker: { listTools: ReturnType<typeof vi.fn>; callTool: ReturnType<typeof vi.fn> };
   let useCase: InvokeTool;
   const analyst = aPrincipal({ roles: ['analyst'] });
@@ -36,6 +38,7 @@ describe('InvokeTool', () => {
     tenants = new mem.MemoryTenantRepository();
     catalog = new mem.MemoryToolCatalogRepository();
     upstreams = new mem.MemoryUpstreamRepository();
+    approvals = new mem.MemoryApprovalRepository();
     const roles = new mem.MemoryRoleRepository();
     invoker = {
       listTools: vi.fn(),
@@ -71,11 +74,14 @@ describe('InvokeTool', () => {
       catalog,
       roles,
       upstreams,
+      approvals,
       rateLimiter: new MemoryRateLimiter(clock),
       invoker: invoker as unknown as ToolInvoker,
       audit,
       clock,
+      ids: new SequentialIds(),
       logger: silentLogger,
+      approvalTtlSeconds: 600,
     });
   });
 
@@ -152,5 +158,63 @@ describe('InvokeTool', () => {
       useCase.execute(analyst, { toolName: 'hr.search_employees', arguments: {} }, ctx),
     ).rejects.toBeInstanceOf(UpstreamError);
     expect(await lastEvent()).toMatchObject({ outcome: 'error', reason: 'upstream_failure' });
+  });
+
+  describe('aprobación humana (four-eyes)', () => {
+    const args = { invoiceId: 'INV-1' };
+    const call = (a: Record<string, unknown> = args) =>
+      useCase.execute(analyst, { toolName: 'hr.search_employees', arguments: a }, ctx);
+    const approve = async (id: string) => {
+      const request = await approvals.findById('tnt_a', id);
+      if (!request) throw new Error('no existe');
+      await approvals.transition({ ...request, status: 'approved' }, 'pending');
+    };
+
+    beforeEach(async () => {
+      await catalog.save(aTool({ requiresApproval: true }));
+    });
+
+    it('no ejecuta: crea una solicitud y la reutiliza en reintentos', async () => {
+      const first = (await call().catch((e: unknown) => e)) as ApprovalRequiredError;
+      expect(first).toBeInstanceOf(ApprovalRequiredError);
+      const again = (await call().catch((e: unknown) => e)) as ApprovalRequiredError;
+      expect(again.approvalId).toBe(first.approvalId);
+      expect(invoker.callTool).not.toHaveBeenCalled();
+      expect(await lastEvent()).toMatchObject({
+        action: 'tool.approval_requested',
+        outcome: 'pending',
+        metadata: { approvalId: first.approvalId, reused: true },
+      });
+    });
+
+    it('una vez aprobada ejecuta exactamente una vez', async () => {
+      const { approvalId } = (await call().catch((e: unknown) => e)) as ApprovalRequiredError;
+      await approve(approvalId);
+
+      await expect(call()).resolves.toBeDefined();
+      expect(invoker.callTool).toHaveBeenCalledTimes(1);
+      expect(await lastEvent()).toMatchObject({ outcome: 'success', metadata: { approvalId } });
+      expect((await approvals.findById('tnt_a', approvalId))?.status).toBe('consumed');
+
+      const next = (await call().catch((e: unknown) => e)) as ApprovalRequiredError;
+      expect(next).toBeInstanceOf(ApprovalRequiredError);
+      expect(next.approvalId).not.toBe(approvalId);
+    });
+
+    it('la aprobación queda ligada a los argumentos exactos', async () => {
+      const { approvalId } = (await call().catch((e: unknown) => e)) as ApprovalRequiredError;
+      await approve(approvalId);
+      await expect(call({ invoiceId: 'INV-2' })).rejects.toBeInstanceOf(ApprovalRequiredError);
+      expect(invoker.callTool).not.toHaveBeenCalled();
+    });
+
+    it('una aprobación vencida ya no sirve', async () => {
+      const { approvalId } = (await call().catch((e: unknown) => e)) as ApprovalRequiredError;
+      await approve(approvalId);
+      clock.advance(601_000);
+      const error = (await call().catch((e: unknown) => e)) as ApprovalRequiredError;
+      expect(error.approvalId).not.toBe(approvalId);
+      expect(invoker.callTool).not.toHaveBeenCalled();
+    });
   });
 });

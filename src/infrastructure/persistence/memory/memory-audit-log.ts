@@ -1,4 +1,4 @@
-import { type AuditLog, type AuditQuery } from '../../../application/ports/audit-log.js';
+import { type AuditLog, type AuditQuery, type ChainHead } from '../../../application/ports/audit-log.js';
 import { type Clock, type IdGenerator } from '../../../application/ports/system.js';
 import { type AuditEvent, type AuditEventDraft } from '../../../domain/audit/audit-event.js';
 import { computeAuditHash, GENESIS_HASH } from '../../../domain/audit/hash-chain.js';
@@ -48,6 +48,20 @@ export class MemoryAuditLog implements AuditLog {
   readChain(tenantId: string, afterSequence: number, limit: number): Promise<AuditEvent[]> {
     const chain = this.chains.get(tenantId) ?? [];
     return Promise.resolve(chain.filter((e) => e.sequence > afterSequence).slice(0, limit));
+  }
+
+  head(tenantId: string): Promise<ChainHead | null> {
+    const last = this.chains.get(tenantId)?.at(-1);
+    return Promise.resolve(last ? { tenantId, sequence: last.sequence, hash: last.hash } : null);
+  }
+
+  listHeads(): Promise<ChainHead[]> {
+    return Promise.resolve(
+      [...this.chains.entries()].flatMap(([tenantId, chain]) => {
+        const last = chain.at(-1);
+        return last ? [{ tenantId, sequence: last.sequence, hash: last.hash }] : [];
+      }),
+    );
   }
 
   /** Solo para tests: permite simular manipulación del almacenamiento. */

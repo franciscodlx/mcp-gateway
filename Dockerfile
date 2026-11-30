@@ -23,6 +23,8 @@ WORKDIR /app
 COPY --from=prod-deps /app/node_modules node_modules
 COPY --from=build /app/dist dist
 COPY package.json ./
+# Destino de los checkpoints de auditoría (volumen propio, separado de la base).
+RUN mkdir -p /anchors && chown node:node /anchors
 USER node
 EXPOSE 7400
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 CMD wget -qO- http://127.0.0.1:${PORT:-7400}/healthz >/dev/null || exit 1

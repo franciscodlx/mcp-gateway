@@ -1,3 +1,4 @@
+import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   connectMcp,
@@ -98,6 +99,89 @@ describe('flujo de autorización', () => {
       loginAsUser(stack.mcp, { tenant: 'acme', email: 'bob@acme.test', password: 'mala' }),
     ).rejects.toBeInstanceOf(HttpError);
     await expect(login('acme', 'dave@acme.test')).rejects.toMatchObject({ status: 401 });
+  });
+});
+
+describe('aprobación humana de herramientas sensibles', () => {
+  it('Carol solicita, Olga aprueba, Carol ejecuta una sola vez', async () => {
+    const carol = await login('acme', 'carol@acme.test');
+    const mcp = await connectMcp(stack.mcp, carol.tokens.access_token);
+    const tool = (await mcp.listTools()).tools.find((t) => t.name === 'finance.approve_payment');
+    expect(tool?._meta).toMatchObject({ 'io.mcp-gateway/requires-approval': true });
+
+    const args = { invoiceId: 'INV-2026-001', comment: 'e2e' };
+    const pay = () => mcp.callTool({ name: 'finance.approve_payment', arguments: args });
+    const first = await pay();
+    expect(first.isError).toBe(true);
+    const { approvalId } = first.structuredContent as { error: string; approvalId: string };
+    expect(first.structuredContent).toMatchObject({ error: 'approval_required' });
+
+    // Carol no es aprobadora: no puede ver ni decidir la bandeja.
+    const asCarol = await adminGet('/approvals', carol.tokens.access_token);
+    expect(asCarol.status).toBe(403);
+
+    const olga = await login('acme', 'olga@acme.test', 'approvals:write');
+    const inbox = (await (await adminGet('/approvals?status=pending', olga.tokens.access_token)).json()) as {
+      approvals: { id: string; requester: { subject: string }; argumentsPreview: unknown }[];
+    };
+    expect(inbox.approvals.find((a) => a.id === approvalId)).toMatchObject({
+      requester: { subject: 'usr_carol' },
+      argumentsPreview: args,
+    });
+    const decide = (id: string, decision: string) =>
+      fetch(`${stack.base}/admin/v1/approvals/${id}/decision`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${olga.tokens.access_token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ decision, note: 'revisado' }),
+      });
+    const decided = await decide(approvalId, 'approve');
+    expect(decided.status).toBe(200);
+    expect(await decided.json()).toMatchObject({ status: 'approved', decidedBy: 'usr_olga' });
+    expect((await decide(approvalId, 'reject')).status).toBe(409);
+
+    const executed = await pay();
+    expect(executed.isError).toBeFalsy();
+    expect(textOf(executed)).toContain('"status": "approved"');
+
+    const again = await pay();
+    expect(again.structuredContent).toMatchObject({ error: 'approval_required' });
+    expect((again.structuredContent as { approvalId: string }).approvalId).not.toBe(approvalId);
+    await mcp.close();
+
+    const alice = await login('acme', 'alice@acme.test', 'audit:read');
+    const { events } = (await (
+      await adminGet(`/audit?resource=finance.approve_payment&limit=20`, alice.tokens.access_token)
+    ).json()) as { events: { action: string; outcome: string }[] };
+    expect(events.map((e) => `${e.action}:${e.outcome}`)).toEqual(
+      expect.arrayContaining([
+        'tool.approval_requested:pending',
+        'tool.approval_decided:success',
+        'tool.call:success',
+      ]),
+    );
+  });
+});
+
+describe('anclaje externo de la auditoría', () => {
+  it('emite checkpoints firmados verificables con el JWKS público', async () => {
+    const alice = await login('acme', 'alice@acme.test', 'audit:read');
+    const post = (path: string, body?: unknown) =>
+      fetch(`${stack.base}/admin/v1${path}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${alice.tokens.access_token}`, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    const issued = await post('/audit/checkpoints');
+    expect(issued.status).toBe(201);
+    const { checkpoint, jws } = (await issued.json()) as { checkpoint: { sequence: number }; jws: string };
+
+    // Un tercero lo verifica sin el gateway, solo con la clave pública.
+    const jwks = createRemoteJWKSet(new URL(`${stack.base}/.well-known/jwks.json`));
+    const { payload } = await jwtVerify(jws, jwks, { typ: 'audit-checkpoint+jwt' });
+    expect(payload).toMatchObject({ tid: 'tnt_acme', seq: checkpoint.sequence });
+
+    expect(await (await post('/audit/checkpoints/verify', { jws })).json()).toMatchObject({ valid: true });
+    expect((await post('/audit/checkpoints/verify', {})).status).toBe(400);
   });
 });
 

@@ -1,60 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import {
-  calculateJwkThumbprint,
-  exportJWK,
-  generateKeyPair,
-  importJWK,
-  importPKCS8,
-  jwtVerify,
-  SignJWT,
-  errors as joseErrors,
-  type CryptoKey,
-  type JWK,
-} from 'jose';
+import { jwtVerify, SignJWT, errors as joseErrors } from 'jose';
 import { type AccessTokenClaims, type AccessTokenService } from '../../application/ports/security.js';
 import { isScope } from '../../domain/access/scopes.js';
 import { AuthenticationError } from '../../domain/shared/errors.js';
-
-const ALG = 'ES256';
-
-interface KeyMaterial {
-  readonly privateKey: CryptoKey;
-  readonly publicKey: CryptoKey | Uint8Array;
-  readonly publicJwk: JWK;
-  readonly kid: string;
-}
+import { loadSigningKeys, SIGNING_ALG as ALG, type SigningKeys } from './signing-keys.js';
 
 /**
  * Access tokens JWT (RFC 9068) firmados con ES256. La clave pública se publica en JWKS
  * para que otros servicios puedan validar tokens sin llamar al gateway.
  */
 export class JoseAccessTokenService implements AccessTokenService {
-  private constructor(
+  constructor(
     private readonly issuer: string,
-    private readonly keys: KeyMaterial,
+    private readonly keys: SigningKeys,
   ) {}
 
-  /** `privateKeyPem` (PKCS#8). Si no se da, se genera una efímera (solo desarrollo). */
+  /** Atajo con clave propia (efímera si no se da PEM). */
   static async create(issuer: string, privateKeyPem?: string): Promise<JoseAccessTokenService> {
-    let privateKey: CryptoKey;
-    let publicJwk: JWK;
-    if (privateKeyPem) {
-      privateKey = await importPKCS8(privateKeyPem, ALG, { extractable: true });
-      const { d: _private, ...pub } = await exportJWK(privateKey);
-      publicJwk = pub;
-    } else {
-      const pair = await generateKeyPair(ALG, { extractable: true });
-      privateKey = pair.privateKey;
-      publicJwk = await exportJWK(pair.publicKey);
-    }
-    const kid = await calculateJwkThumbprint(publicJwk);
-    const publicKey = await importJWK(publicJwk, ALG);
-    return new JoseAccessTokenService(issuer, {
-      privateKey,
-      publicKey,
-      publicJwk: { ...publicJwk, kid, alg: ALG, use: 'sig' },
-      kid,
-    });
+    return new JoseAccessTokenService(issuer, await loadSigningKeys(privateKeyPem));
   }
 
   async issue(claims: Omit<AccessTokenClaims, 'tokenId' | 'expiresAt'>, ttlSeconds: number): Promise<string> {

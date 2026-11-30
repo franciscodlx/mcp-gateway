@@ -154,4 +154,34 @@ export const MIGRATIONS: readonly Migration[] = [
         FOR EACH STATEMENT EXECUTE FUNCTION audit_events_append_only();
     `,
   },
+  {
+    version: '002_human_approvals',
+    sql: /* sql */ `
+      -- Las herramientas de riesgo alto ya existentes pasan a exigir aprobación (secure by default).
+      ALTER TABLE tools ADD COLUMN requires_approval boolean NOT NULL DEFAULT false;
+      UPDATE tools SET requires_approval = true WHERE risk_level = 'high';
+
+      CREATE TABLE approval_requests (
+        tenant_id          text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        id                 text NOT NULL,
+        tool_name          text NOT NULL,
+        arguments_hash     text NOT NULL,
+        arguments_preview  jsonb NOT NULL,
+        requester          jsonb NOT NULL,
+        status             text NOT NULL
+          CHECK (status IN ('pending', 'approved', 'rejected', 'consumed')),
+        created_at         timestamptz NOT NULL,
+        expires_at         timestamptz NOT NULL,
+        decided_at         timestamptz,
+        decided_by         text,
+        decision_note      text,
+        consumed_at        timestamptz,
+        PRIMARY KEY (tenant_id, id)
+      );
+      CREATE INDEX approval_requests_lookup_idx
+        ON approval_requests (tenant_id, (requester->>'subject'), tool_name, arguments_hash)
+        WHERE status IN ('pending', 'approved');
+      CREATE INDEX approval_requests_inbox_idx ON approval_requests (tenant_id, status, created_at DESC);
+    `,
+  },
 ];

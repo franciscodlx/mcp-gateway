@@ -1,6 +1,6 @@
 {
   "name": "mcp-gateway",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "MCP Gateway empresarial: puerta de entrada única para que agentes usen herramientas internas con OAuth 2.1, permisos por herramienta/usuario, auditoría, límites de uso y multi-tenant.",
   "type": "module",

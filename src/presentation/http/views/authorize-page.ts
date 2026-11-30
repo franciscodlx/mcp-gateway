@@ -9,6 +9,7 @@ const SCOPE_LABELS: Record<Scope, string> = {
   [Scopes.toolsCall]: 'Ejecutar herramientas internas en tu nombre',
   [Scopes.auditRead]: 'Consultar el registro de auditoría (solo administradores)',
   [Scopes.adminWrite]: 'Administrar roles, herramientas y upstreams (solo administradores)',
+  [Scopes.approvalsWrite]: 'Aprobar o rechazar acciones sensibles de otras personas (solo aprobadores)',
 };
 
 const escapeHtml = (value: string) =>

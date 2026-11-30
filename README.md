@@ -24,6 +24,8 @@ llamada al sistema interno correcto — aislando a cada tenant.
 | **Permisos por herramienta y por usuario** | Roles con grants glob (`hr.*`, `finance.get_*`) + excepciones por usuario. **Default-deny, deny-overrides**. Los comodines **nunca** conceden herramientas de riesgo alto. `tools/list` se filtra: cada agente solo _ve_ lo que puede usar. Scopes OAuth de grano grueso (`tools:read`, `tools:call`, `audit:read`, `admin:write`) + política fina por herramienta. Los permisos se reevalúan en cada petición: quitar un rol surte efecto aunque el token siga vigente.                                                                                                                                                  |
 | **Auditoría completa**                     | Cada login, emisión/rotación/revocación de token, `tools/list`, `tools/call` (permitida, denegada, limitada o fallida) y cambio administrativo. Argumentos redactados (llaves sensibles, tamaño acotado). **Cadena de hashes SHA-256 por tenant** con secuencia monótona: alterar, borrar o reordenar se detecta (`GET /admin/v1/audit/verify`). En Postgres la tabla es append-only por triggers.                                                                                                                                                                                                                        |
 | **Límites de uso**                         | Token bucket por tenant, por usuario y por herramienta (reglas glob). Redis + Lua atómico (multi-réplica) o memoria. Además: anti fuerza bruta en login y límites por IP en `/register` y `/token`.                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| **Aprobación humana (four-eyes)**          | Las herramientas con `requiresApproval` (por defecto, toda herramienta nueva de riesgo alto) no se ejecutan a la primera: se crea una solicitud ligada al **hash exacto de los argumentos**. Una persona con rol `approver`/`admin` (y scope `approvals:write`), distinta de quien la pidió, la aprueba o rechaza; el agente reintenta con los mismos argumentos y la aprobación se **consume una sola vez**. Caduca (`APPROVAL_TTL_SECONDS`). Funciona con cualquier cliente MCP: el agente recibe `approval_required` con el id de la solicitud. Esperar una aprobación no gasta cuota.                                 |
+| **Anclaje externo de la auditoría**        | Checkpoints `{tenant, secuencia, hash}` firmados con la clave del gateway (JWS `audit-checkpoint+jwt`, verificables con el JWKS público). Se publican periódicamente a un destino fuera de la base (`AUDIT_ANCHOR_SINK=file\|webhook`) y se pueden verificar contra la base: detecta incluso una reescritura coherente de toda la cadena por un superusuario de BD.                                                                                                                                                                                                                                                       |
 | **Multi-tenant**                           | Toda consulta lleva `tenantId` en la firma del repositorio. Usuarios, roles, upstreams, catálogo, cuotas y cadena de auditoría son por tenant. Un mismo upstream puede servir a varios tenants: el gateway le propaga la identidad en `_meta`. Tenants suspendibles al instante.                                                                                                                                                                                                                                                                                                                                          |
 
 ## Probarlo
@@ -47,14 +49,15 @@ pnpm demo           # terminal 3
 
 ### Usuarios demo (contraseña `Passw0rd!`)
 
-| Tenant   | Usuario                                               | Qué demuestra                                                                    |
-| -------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `acme`   | `alice@acme.test`                                     | Admin: API de administración y auditoría (pide scopes `audit:read admin:write`). |
-| `acme`   | `bob@acme.test`                                       | Analista RR. HH. + Finanzas, con **deny por usuario** a `hr.get_employee`.       |
-| `acme`   | `carol@acme.test`                                     | Aprobadora: única con `finance.approve_payment` (riesgo alto, **3/min**).        |
-| `acme`   | `dave@acme.test`                                      | Usuario deshabilitado: no puede iniciar sesión.                                  |
-| `globex` | `eve@globex.test`, `frank@globex.test`                | Otro tenant, mismo upstream, datos distintos.                                    |
-| `acme`   | `svc-reporting-bot` / `demo-service-secret-change-me` | Agente de servicio (`client_credentials`).                                       |
+| Tenant   | Usuario                                               | Qué demuestra                                                                             |
+| -------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `acme`   | `alice@acme.test`                                     | Admin: API de administración y auditoría (pide scopes `audit:read admin:write`).          |
+| `acme`   | `bob@acme.test`                                       | Analista RR. HH. + Finanzas, con **deny por usuario** a `hr.get_employee`.                |
+| `acme`   | `carol@acme.test`                                     | Pagos: única con `finance.approve_payment` (riesgo alto, **3/min**, requiere aprobación). |
+| `acme`   | `olga@acme.test`                                      | Aprobadora (rol `approver`): decide solicitudes (pide scope `approvals:write`).           |
+| `acme`   | `dave@acme.test`                                      | Usuario deshabilitado: no puede iniciar sesión.                                           |
+| `globex` | `eve@globex.test`, `frank@globex.test`                | Otro tenant, mismo upstream, datos distintos.                                             |
+| `acme`   | `svc-reporting-bot` / `demo-service-secret-change-me` | Agente de servicio (`client_credentials`).                                                |
 
 ### Conectar un cliente MCP real
 
@@ -71,21 +74,25 @@ el login en el navegador.
 
 ## API
 
-| Endpoint                                                                         | Descripción                                                                  |
-| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `POST /mcp`                                                                      | Endpoint MCP (Streamable HTTP, stateless). Requiere `Authorization: Bearer`. |
-| `GET /.well-known/oauth-protected-resource[/mcp]`                                | Metadatos del recurso (RFC 9728).                                            |
-| `GET /.well-known/oauth-authorization-server`                                    | Metadatos del AS (RFC 8414).                                                 |
-| `GET /.well-known/jwks.json`                                                     | Clave pública para validar tokens.                                           |
-| `GET/POST /authorize`, `POST /token`, `POST /register`, `POST /revoke`           | OAuth 2.1.                                                                   |
-| `GET /admin/v1/me`                                                               | Identidad efectiva del token.                                                |
-| `GET /admin/v1/audit?action=&outcome=&actor=&resource=&from=&to=&before=&limit=` | Búsqueda en auditoría (`audit:read`).                                        |
-| `GET /admin/v1/audit/verify`                                                     | Verifica la integridad de toda la cadena del tenant.                         |
-| `GET /admin/v1/roles`, `PUT /admin/v1/roles/:name`                               | Roles y grants (`admin:write`).                                              |
-| `GET /admin/v1/users`, `PUT /admin/v1/users/:id/access`                          | Roles y excepciones por usuario.                                             |
-| `GET/POST /admin/v1/upstreams`, `POST /admin/v1/upstreams/:id/sync`              | Sistemas internos y descubrimiento de herramientas.                          |
-| `GET /admin/v1/tools`, `PATCH /admin/v1/tools/:name`                             | Habilitar/deshabilitar y clasificar riesgo.                                  |
-| `GET /healthz`, `GET /readyz`                                                    | Liveness / readiness (Postgres, Redis).                                      |
+| Endpoint                                                                         | Descripción                                                                         |
+| -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `POST /mcp`                                                                      | Endpoint MCP (Streamable HTTP, stateless). Requiere `Authorization: Bearer`.        |
+| `GET /.well-known/oauth-protected-resource[/mcp]`                                | Metadatos del recurso (RFC 9728).                                                   |
+| `GET /.well-known/oauth-authorization-server`                                    | Metadatos del AS (RFC 8414).                                                        |
+| `GET /.well-known/jwks.json`                                                     | Clave pública para validar tokens.                                                  |
+| `GET/POST /authorize`, `POST /token`, `POST /register`, `POST /revoke`           | OAuth 2.1.                                                                          |
+| `GET /admin/v1/me`                                                               | Identidad efectiva del token.                                                       |
+| `GET /admin/v1/audit?action=&outcome=&actor=&resource=&from=&to=&before=&limit=` | Búsqueda en auditoría (`audit:read`).                                               |
+| `GET /admin/v1/audit/verify`                                                     | Verifica la integridad de toda la cadena del tenant.                                |
+| `POST /admin/v1/audit/checkpoints`                                               | Emite un checkpoint firmado del estado actual de la cadena (`audit:read`).          |
+| `POST /admin/v1/audit/checkpoints/verify` `{ jws }`                              | Comprueba un checkpoint guardado externamente contra la base.                       |
+| `GET /admin/v1/approvals?status=`, `GET /admin/v1/approvals/:id`                 | Bandeja de aprobaciones (`approver`/`admin` + `approvals:write`).                   |
+| `POST /admin/v1/approvals/:id/decision` `{ decision: approve\|reject, note? }`   | Decide una solicitud (nunca la propia).                                             |
+| `GET /admin/v1/roles`, `PUT /admin/v1/roles/:name`                               | Roles y grants (`admin:write`).                                                     |
+| `GET /admin/v1/users`, `PUT /admin/v1/users/:id/access`                          | Roles y excepciones por usuario.                                                    |
+| `GET/POST /admin/v1/upstreams`, `POST /admin/v1/upstreams/:id/sync`              | Sistemas internos y descubrimiento de herramientas.                                 |
+| `GET /admin/v1/tools`, `PATCH /admin/v1/tools/:name`                             | Habilitar/deshabilitar, clasificar riesgo y exigir aprobación (`requiresApproval`). |
+| `GET /healthz`, `GET /readyz`                                                    | Liveness / readiness (Postgres, Redis).                                             |
 
 La API de administración exige **rol `admin` en el tenant y** el scope correspondiente en el token:
 un agente que actúa en nombre de un admin no hereda poderes de admin salvo delegación explícita.

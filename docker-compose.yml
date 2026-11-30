@@ -63,6 +63,14 @@ services:
       SEED_DEMO: 'true'
       DEMO_UPSTREAM_URL: http://upstream:7401
       LOG_LEVEL: info
+      APPROVAL_TTL_SECONDS: '900'
+      # Checkpoints firmados de la auditoría a un volumen independiente de Postgres
+      # (en producción: webhook a un SIEM o bucket con object lock).
+      AUDIT_ANCHOR_SINK: file
+      AUDIT_ANCHOR_FILE: /anchors/audit-anchors.jsonl
+      AUDIT_ANCHOR_INTERVAL_SECONDS: '60'
+    volumes:
+      - anchors:/anchors
     secrets:
       - jwt_signing_key
     ports:
@@ -74,3 +82,4 @@ secrets:
 
 volumes:
   pgdata:
+  anchors:

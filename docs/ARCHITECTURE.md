@@ -34,9 +34,11 @@ Bearer JWT ──verify(iss, aud, exp, firma)──▶ PrincipalLoader (estado A
        1. tenant activo
        2. herramienta existe en el catálogo del tenant      (inexistente ≡ no autorizada: no se filtra el catálogo)
        3. evaluateToolAccess: scope → habilitada → deny-overrides → allow → default-deny
-       4. cuotas: herramienta → usuario → tenant            (de lo específico a lo general)
-       5. upstream habilitado → McpUpstreamInvoker (identidad en _meta, credencial de servicio en headers)
-       6. auditoría del resultado (success | denied | rate_limited | error) con args redactados
+       4. aprobación humana si la herramienta la exige     (sin aprobación vigente para ESTOS args → solicitud + approval_required)
+       5. cuotas: herramienta → usuario → tenant            (de lo específico a lo general)
+       6. consumir la aprobación (approved → consumed, atómico, uso único)
+       7. upstream habilitado → McpUpstreamInvoker (identidad en _meta, credencial de servicio en headers)
+       8. auditoría del resultado (success | denied | rate_limited | pending | error) con args redactados
 ```
 
 Los fallos se devuelven al agente como resultado MCP `isError` (con código estable), no como error JSON-RPC:
@@ -48,6 +50,8 @@ así el modelo los entiende y puede reaccionar.
 - [ADR-002](adr/002-modelo-de-autorizacion.md) — Modelo de autorización: scopes gruesos + política fina por herramienta.
 - [ADR-003](adr/003-auditoria-con-cadena-de-hashes.md) — Auditoría append-only con cadena de hashes por tenant.
 - [ADR-004](adr/004-mcp-stateless.md) — Endpoint MCP stateless y pool de conexiones a upstreams.
+- [ADR-005](adr/005-aprobacion-humana.md) — Aprobación humana ligada a argumentos y de uso único.
+- [ADR-006](adr/006-anclaje-externo-de-auditoria.md) — Checkpoints firmados de la auditoría fuera de la base.
 
 ## Puntos de extensión
 
@@ -55,6 +59,7 @@ así el modelo los entiende y puede reaccionar.
 | --------------------------------------------------- | ------------------------------------------------------------------------ |
 | SSO corporativo (OIDC/SAML) en lugar de contraseñas | `AuthenticateUser` (o un nuevo caso de uso que federe y emita el código) |
 | Secretos de upstream en Vault/KMS                   | `Upstream.headers` → resolver en `McpUpstreamInvoker`                    |
-| Exportar auditoría a SIEM                           | Decorador de `AuditLog` que publique en una cola tras el `append`        |
-| Aprobación humana para riesgo alto                  | Paso adicional en `InvokeTool` antes de invocar el upstream              |
+| Exportar eventos de auditoría a SIEM                | Decorador de `AuditLog` que publique en una cola tras el `append`        |
+| Otro destino de anclaje (S3 Object Lock, Kafka…)    | Implementar `AnchorSink` y elegirlo en `main/container.ts`               |
+| Avisar a aprobadores (Slack, correo)                | Suscriptor del evento `tool.approval_requested` / puerto de notificación |
 | Otro almacenamiento / limitador                     | Implementar el puerto y elegirlo en `main/container.ts`                  |
