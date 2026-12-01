@@ -7,7 +7,9 @@ Gateway MCP empresarial (Node 22 + TypeScript estricto, Express 5, SDK MCP 1.32)
 - `pnpm check` — typecheck + lint + prettier + tests. Debe quedar verde antes de dar algo por terminado.
 - `pnpm dev:upstream` + `pnpm dev:idp` + `pnpm dev` — modo memoria con datos demo (puertos 7400 gateway / 7401 upstream / 7402 IdP OIDC).
 - `pnpm test:pg` — adaptadores Postgres contra `mcp_gateway_test` del compose (la recrea; crearla una vez con `docker compose exec postgres createdb -U gateway mcp_gateway_test`). Obligatorio al tocar migraciones o repos `Pg*`: `pnpm check` corre en memoria y no los cubre.
-- `docker compose up -d --build` — modo producción local (Postgres :7432, Redis, upstream interno, gateway :7400). Requiere `.data/jwt.pem` (`pnpm keys:generate > .data/jwt.pem`) y `.data/secrets-master.key` (`pnpm -s keys:master > .data/secrets-master.key`). Incluye Vault dev en :7820 (token `dev-root-token`).
+- `docker compose up -d --build` — modo producción local (Postgres :7432, Redis, upstream interno, gateway :7400). Requiere `.data/jwt.pem` (`pnpm keys:generate > .data/jwt.pem`) y `.data/secrets-master.key` (`pnpm keys:master > .data/secrets-master.key`). Incluye Vault dev en :7820 (token `dev-root-token`).
+- `pnpm bootstrap` — prepara un clon nuevo (llaves en `.data/` y `.env`), idempotente.
+- `pnpm --silent auth:token <tenant> <email> "<scopes>"` — access token real para probar la API con curl.
 - `pnpm demo` — recorrido end-to-end contra una instancia levantada (`GATEWAY_URL` para otra URL).
 
 ## Reglas

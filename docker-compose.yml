@@ -2,7 +2,7 @@
 # distribuido), un servidor MCP interno de demo y el gateway. Solo el gateway se publica al host.
 #
 #   pnpm keys:generate > .data/jwt.pem                  # una vez
-#   pnpm -s keys:master > .data/secrets-master.key      # una vez
+#   pnpm keys:master > .data/secrets-master.key      # una vez
 #   docker compose up -d --build
 
 name: mcp-gateway

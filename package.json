@@ -27,6 +27,8 @@
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test",
     "db:migrate": "tsx --env-file-if-exists=.env src/main/migrate.ts",
     "demo": "tsx scripts/demo-agent.ts",
+    "auth:token": "tsx scripts/get-token.ts",
+    "bootstrap": "tsx scripts/bootstrap.ts",
     "keys:master": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('base64'))\"",
     "keys:generate": "tsx scripts/generate-signing-key.ts",
     "up": "docker compose up -d --build",

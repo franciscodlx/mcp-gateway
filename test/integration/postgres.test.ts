@@ -1,3 +1,4 @@
+import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { hashToolArguments } from '../../src/domain/approval/approval-request.js';
 import { GENESIS_HASH } from '../../src/domain/audit/hash-chain.js';
@@ -8,7 +9,7 @@ import { aTenant, aTool, anIdp, FakeClock, silentLogger } from '../support/fixtu
 
 /**
  * Adaptadores Postgres contra una base real. Se ejecuta solo con TEST_DATABASE_URL
- * (`pnpm test:pg` usa la base de pruebas del Postgres de docker compose).
+ * (`pnpm test:pg` usa la base de pruebas del Postgres de docker compose; la crea si no existe).
  * ⚠ Borra y recrea el esquema `public` de esa base: nunca apuntarla a datos reales.
  */
 const url = process.env['TEST_DATABASE_URL'];
@@ -20,6 +21,7 @@ describe.skipIf(!url)('adaptadores Postgres', () => {
   const ids = { next: () => `00000000-0000-4000-8000-${String(++n).padStart(12, '0')}` };
 
   beforeAll(async () => {
+    await ensureDatabase(url ?? '');
     pool = createPool(url ?? '');
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
     expect(await migrate(pool, silentLogger)).toEqual([
@@ -138,3 +140,20 @@ describe.skipIf(!url)('adaptadores Postgres', () => {
     await expect(pool.query("UPDATE audit_events SET outcome = 'denied'")).rejects.toThrow(/append-only/);
   });
 });
+
+/** Crea la base de pruebas si falta, conectándose a la base de mantenimiento `postgres`. */
+async function ensureDatabase(connectionString: string): Promise<void> {
+  const target = new URL(connectionString);
+  const name = decodeURIComponent(target.pathname.slice(1));
+  if (!/^[a-z0-9_]+$/.test(name)) throw new Error(`Nombre de base de pruebas inválido: ${name}`);
+  const admin = new URL(connectionString);
+  admin.pathname = '/postgres';
+  const client = new pg.Client({ connectionString: admin.toString() });
+  await client.connect();
+  try {
+    const { rowCount } = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [name]);
+    if (!rowCount) await client.query(`CREATE DATABASE ${name}`);
+  } finally {
+    await client.end();
+  }
+}
